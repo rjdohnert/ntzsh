@@ -1,0 +1,124 @@
+2026-12-04
+
+Development and hardening infrastructure
+- Added tools\audit.ps1 and Windows CI to build, run self-tests, execute
+  deterministic parser fuzz smoke cases, and analyze every C translation unit.
+- Added a 180-case parser/execution fuzz smoke harness and fixed a stack
+  overflow found by it: quoted compound keywords and () syntax no longer enter
+  the AST parser, and escaped quotes are respected while splitting pipes and
+  semicolons.
+- Split AST scope/function-frame management into src\ast\ast_scope.c and moved
+  shared parsing, quoting, and distance helpers into src\core\shell_utils.c.
+- Added structured shell_execute_argv execution; find, xargs, and apply now
+  preserve command arguments without reconstructing untrusted shell text.
+- Implemented or rejected previously ignored pr, col, morse, netstat,
+  traceroute, and arp options, and normalized find/xargs/apply failure codes.
+- Expanded the internal self-test suite to 45 tests and documented the complete
+  audit command for contributors.
+
+Source audit
+- Individually reviewed all 50 source modules under src, covering the AST,
+  batch engine, BSD utilities, CMD builtins, core shell, redirection, math,
+  and path subsystems.
+
+Security
+- Fixed command injection in find -exec, xargs, and apply by shell-quoting
+  discovered filenames, stdin tokens, and substituted arguments instead of
+  reparsing attacker-controlled text as shell syntax.
+- Replaced lookbib's unbounded record strcat with a dynamically-sized,
+  allocation-checked buffer.
+- Hardened shred to require a cryptographic random source, fail on read/write
+  and flush errors, avoid zero-byte overwrite loops, validate file operations,
+  and report truncation/removal failures.
+- Restricted tasklist/taskkill filters to known fields and valid operators;
+  malformed or unsupported destructive filters now fail instead of selecting
+  unintended processes.
+
+Shell, parser, and execution
+- Corrected ternary expressions so only the selected branch is evaluated, and
+  rejected non-whitespace trailing arithmetic input.
+- Reworked here-document redirection to use atomically-created auto-deleting
+  temporary files, avoiding pipe-buffer deadlocks for large input.
+- Run builtin pipeline stages in child processes, limit inherited pipeline
+  handles to the current stage, and prevent unrelated pipe ends from delaying
+  EOF.
+- Bounded prompt formatting safely after snprintf truncation and stopped
+  rendering prompts for noninteractive input.
+- Disabled command-correction prompts outside an interactive stdin and restored
+  call as a recognized builtin.
+- Preserved command whitespace when reloading history entries.
+- Added safe zero-length/path-null validation to path normalization.
+
+Batch and Windows builtins
+- Batch parsing now preserves complete physical lines and reports overlength
+  lines rather than executing a remainder as a second command.
+- Batch call frames now parse and preserve label arguments for %1, %2, and %*.
+- Added allocation-failure handling while loading and expanding batch scripts.
+- Fixed dir /-c dispatch, attrib failure propagation, and wait behavior for
+  stopped jobs.
+
+BSD utility correctness
+- Rejected unconsumed POSIX regex syntax and invalid extended-regex suffixes.
+- Preserved the final newline state of sed input.
+- Added JSON Unicode UTF-8 and surrogate-pair decoding, escaped emitted object
+  keys, and fixed the "." filter when a filename follows it.
+- Fixed diff -B blank-line-only changes and reject inputs beyond the supported
+  4000-line comparison dimension instead of silently truncating them.
+- Added shuf allocation checks and fetch read/write/close error propagation.
+
+Regression coverage and validation
+- Expanded the internal self-test suite from 38 to 45 tests, including ternary
+  short-circuiting, malformed expressions, regex rejection, jq Unicode/key
+  escaping, unterminated sed lines, command injection boundaries, large
+  here-documents, real pipelines, and batch label arguments.
+- All 35 C translation units compiled with -Wall/-Wextra and were analyzed
+  with Clang static analysis.
+- Internal self-test suite: 45 passed, 0 failed.
+- Focused smoke checks verified batch CALL arguments, diff -B, xargs/apply/find
+  metacharacter containment, invalid taskkill filter rejection, and
+  noninteractive command-not-found behavior without correction prompts.
+
+2026-12-02
+
+Security
+- Disabled signify signing, verification, and key generation because this build
+  did not perform cryptography; unsupported operations now fail closed.
+- Replaced predictable in-place temporary files used by sed, dos2unix,
+  unix2dos, unix2mac, and patch with atomically-created random sibling files.
+- Prevented sed backup names from replacing an existing file or reparse point.
+- Removed a destructive fallback that deleted conversion destinations before
+  atomic replacement.
+
+Path and archive fixes
+- Fixed quoted Windows drive roots such as cd "C:\" and preserved UNC paths
+  with leading double backslashes.
+- Fixed interactive line continuation so typing an unquoted Windows path ending
+  in a backslash, including cd C:\ and relative cd paths, executes immediately
+  instead of opening PS2.
+- Preserved forward-slash UNC paths such as //server/share during Win32
+  conversion.
+- Fixed archive extraction path containment checks for drive roots and paths
+  ending in a separator.
+
+Correctness and hardening
+- Added null guards to variable expansion and batch parameter expansion.
+- Fixed reverse-i-search so repeated Ctrl+R advances to older history matches.
+- Fixed awk-owned program buffer cleanup.
+- Added allocation checks for shuf.
+- Prevented sed parser failures from leaving partially initialized commands.
+- Added an integer zero-divisor guard in expression evaluation.
+- Fixed quiet directory removal (/q) to suppress all expected error output.
+- Made curl redirect following honor -L/--location instead of always enabling it.
+- Fixed od duplicate-line suppression so -v controls showing repeated blocks.
+- Rejects unsupported md5 -c verification explicitly instead of silently
+  producing ordinary digests.
+- Added regression coverage for quoted drive roots, UNC paths, and signify
+  fail-closed behavior.
+
+Validation
+- All source modules were compiled with warnings enabled and reviewed with
+  Clang static analysis.
+- Internal self-test suite: 38 passed, 0 failed.
+- Smoke-tested interactive quoted cd "C:\", UNC argument handling, secure sed
+  temporary-file behavior, and archive extraction into a trailing-separator
+  destination.

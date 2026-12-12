@@ -1,0 +1,22 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Verify build toolchain
+        shell: pwsh
+        run: |
+          clang --version
+          python --version
+      - name: Build, test, fuzz, and analyze
+        shell: pwsh
+        run: .\tools\audit.ps1
