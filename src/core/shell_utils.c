@@ -91,26 +91,87 @@ bool shell_append_quoted_arg(char *dest, size_t dest_size, size_t *length,
     return true;
 }
 
+void strbuf_init(StrBuf *sb, size_t initial_cap) {
+    if (!sb) return;
+    sb->len = 0;
+    sb->oom = false;
+    sb->cap = (initial_cap > 0) ? initial_cap : 64;
+    sb->data = (char *)malloc(sb->cap);
+    if (!sb->data) {
+        sb->cap = 0;
+        sb->oom = true;
+    } else {
+        sb->data[0] = '\0';
+    }
+}
+
+static bool strbuf_reserve(StrBuf *sb, size_t extra) {
+    if (!sb || sb->oom) return false;
+    if (extra > SIZE_MAX - sb->len - 1) {
+        sb->oom = true;
+        return false;
+    }
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) return true;
+    size_t ncap = sb->cap ? sb->cap : 64;
+    while (ncap < needed) {
+        if (ncap > SIZE_MAX / 2) { ncap = needed; break; }
+        ncap *= 2;
+    }
+    char *grown = (char *)realloc(sb->data, ncap);
+    if (!grown) {
+        sb->oom = true;
+        return false;
+    }
+    sb->data = grown;
+    sb->cap = ncap;
+    return true;
+}
+
+bool strbuf_append_n(StrBuf *sb, const char *s, size_t n) {
+    if (!sb || (!s && n > 0)) return false;
+    if (!strbuf_reserve(sb, n)) return false;
+    if (n > 0) memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+    return true;
+}
+
+bool strbuf_append(StrBuf *sb, const char *s) {
+    if (!s) return true;
+    return strbuf_append_n(sb, s, strlen(s));
+}
+
+bool strbuf_append_char(StrBuf *sb, char ch) {
+    return strbuf_append_n(sb, &ch, 1);
+}
+
+void strbuf_free(StrBuf *sb) {
+    if (!sb) return;
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
 int shell_execute_argv(Shell *self, int argc, char **argv) {
     if (!self || argc <= 0 || !argv || !argv[0]) return 1;
-    size_t capacity = 1;
+    StrBuf sb;
+    strbuf_init(&sb, 256);
     for (int i = 0; i < argc; i++) {
-        if (!argv[i]) return 1;
-        size_t arg_len = strlen(argv[i]);
-        if (arg_len > (SIZE_MAX - capacity - 3) / 4) return 1;
-        capacity += arg_len * 4 + 3;
-    }
-    char *line = (char *)malloc(capacity);
-    if (!line) return 1;
-    size_t length = 0;
-    line[0] = '\0';
-    for (int i = 0; i < argc; i++) {
-        if (!shell_append_quoted_arg(line, capacity, &length, argv[i], i > 0)) {
-            free(line);
-            return 1;
+        if (!argv[i]) { strbuf_free(&sb); return 1; }
+        if (i > 0 && !strbuf_append_char(&sb, ' ')) { strbuf_free(&sb); return 1; }
+        if (!strbuf_append_char(&sb, '\'')) { strbuf_free(&sb); return 1; }
+        for (const char *p = argv[i]; *p; p++) {
+            if (*p == '\'') {
+                if (!strbuf_append_n(&sb, "'\\''", 4)) { strbuf_free(&sb); return 1; }
+            } else {
+                if (!strbuf_append_char(&sb, *p)) { strbuf_free(&sb); return 1; }
+            }
         }
+        if (!strbuf_append_char(&sb, '\'')) { strbuf_free(&sb); return 1; }
     }
-    int result = self->vptr->execute_line(self, line);
-    free(line);
+    int result = sb.data ? self->vptr->execute_line(self, sb.data) : 1;
+    strbuf_free(&sb);
     return result;
 }

@@ -466,7 +466,9 @@ static void json_print(const JsonValue *v, int indent, bool raw_string, bool com
             printf(v->u.bool_val ? "true" : "false");
             break;
         case JSON_NUMBER:
-            if (v->u.num_val == (double)(long long)v->u.num_val) {
+            if (v->u.num_val >= -9007199254740992.0 &&
+                v->u.num_val <= 9007199254740992.0 &&
+                v->u.num_val == (double)(long long)v->u.num_val) {
                 printf("%lld", (long long)v->u.num_val);
             } else {
                 printf("%g", v->u.num_val);
@@ -533,7 +535,7 @@ static void json_print(const JsonValue *v, int indent, bool raw_string, bool com
 /* ========================================================================= */
 
 /* Handles expressions like ., .foo, .foo.bar, .items[], .items[0], .items[0].name, keys, length */
-static void eval_filter_node(const JsonValue *root, const char *filter, bool raw_string, bool compact);
+static void eval_filter_node(const JsonValue *root, const char *filter, bool raw_string, bool compact, int depth);
 
 static const JsonValue *lookup_field(const JsonValue *obj, const char *key) {
     if (!obj || obj->type != JSON_OBJECT) return NULL;
@@ -552,11 +554,59 @@ static const JsonValue *lookup_index(const JsonValue *arr, int idx) {
     return it ? it->val : NULL;
 }
 
-static void eval_filter_node(const JsonValue *v, const char *filter, bool raw_string, bool compact) {
-    if (!v) return;
+static void eval_filter_node(const JsonValue *v, const char *filter, bool raw_string, bool compact, int depth) {
+    if (!v || depth > 256) return;
 
     /* Trim leading spaces */
     while (*filter == ' ') filter++;
+
+    /* Handle piped filters: e.g. .foo | length */
+    const char *pipe_pos = strchr(filter, '|');
+    if (pipe_pos) {
+        char lhs[256];
+        size_t llen = (size_t)(pipe_pos - filter);
+        if (llen >= sizeof(lhs)) llen = sizeof(lhs) - 1;
+        memcpy(lhs, filter, llen);
+        lhs[llen] = '\0';
+        while (llen > 0 && lhs[llen - 1] == ' ') lhs[--llen] = '\0';
+        const char *rhs = pipe_pos + 1;
+        while (*rhs == ' ') rhs++;
+
+        const JsonValue *target = v;
+        const char *lp = lhs;
+        if (*lp == '.') lp++;
+        while (*lp) {
+            char seg[128] = {0};
+            int si = 0;
+            while (*lp && *lp != '.' && *lp != '[') {
+                if (si < (int)sizeof(seg) - 1) seg[si++] = *lp++;
+                else lp++;
+            }
+            seg[si] = '\0';
+            if (si > 0) {
+                target = lookup_field(target, seg);
+                if (!target) return;
+            }
+            while (*lp == '[') {
+                lp++;
+                char nb[32] = {0};
+                int ni = 0;
+                while (*lp && *lp != ']') {
+                    if (ni < (int)sizeof(nb) - 1) nb[ni++] = *lp++;
+                    else lp++;
+                }
+                if (*lp == ']') lp++;
+                char *ep = NULL;
+                long idx = strtol(nb, &ep, 10);
+                if (nb[0] == '\0' || !ep || *ep != '\0') return;
+                target = lookup_index(target, (int)idx);
+                if (!target) return;
+            }
+            if (*lp == '.') lp++;
+        }
+        eval_filter_node(target, rhs, raw_string, compact, depth + 1);
+        return;
+    }
 
     /* Special functions */
     if (strcmp(filter, "keys") == 0 || strcmp(filter, ". | keys") == 0) {
@@ -627,7 +677,10 @@ static void eval_filter_node(const JsonValue *v, const char *filter, bool raw_st
                 else filter++;
             }
             if (*filter == ']') filter++;
-            array_index = atoi(num_buf);
+            char *endp = NULL;
+            long idx_val = strtol(num_buf, &endp, 10);
+            if (num_buf[0] == '\0' || !endp || *endp != '\0') return;
+            array_index = (int)idx_val;
             curr = lookup_index(curr, array_index);
             if (!curr) return;
         }
@@ -636,13 +689,13 @@ static void eval_filter_node(const JsonValue *v, const char *filter, bool raw_st
     if (is_array_iterate) {
         if (!curr || curr->type != JSON_ARRAY) return;
         for (JsonArrayItem *it = curr->u.arr.head; it; it = it->next) {
-            eval_filter_node(it->val, filter, raw_string, compact);
+            eval_filter_node(it->val, filter, raw_string, compact, depth + 1);
         }
         return;
     }
 
     /* Recurse with rest of path */
-    eval_filter_node(curr, filter, raw_string, compact);
+    eval_filter_node(curr, filter, raw_string, compact, depth + 1);
 }
 
 /* ========================================================================= */
@@ -677,15 +730,17 @@ int cmd_jq(Shell *self, int argc, char **argv) {
     size_t input_len = 0;
 
     if (file_name) {
-        FILE *f = fopen(file_name, "rb");
+        char win_file[MAX_PATH];
+        path_to_win32(file_name, win_file, sizeof(win_file));
+        FILE *f = fopen(win_file, "rb");
         if (!f) {
             fprintf(stderr, "jq: error: could not open file %s\n", file_name);
             return 1;
         }
-        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
-        long file_len = ftell(f);
-        if (file_len < 0 || (unsigned long long)file_len == SIZE_MAX ||
-            fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 1; }
+        if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
+        __int64 file_len = _ftelli64(f);
+        if (file_len < 0 || (unsigned long long)file_len >= SIZE_MAX ||
+            _fseeki64(f, 0, SEEK_SET) != 0) { fclose(f); return 1; }
         input_len = (size_t)file_len;
         input_buf = (char *)malloc(input_len + 1);
         if (!input_buf) { fclose(f); return 1; }
@@ -732,7 +787,7 @@ int cmd_jq(Shell *self, int argc, char **argv) {
         return 2;
     }
 
-    eval_filter_node(root, filter, raw_output, compact);
+    eval_filter_node(root, filter, raw_output, compact, 0);
     json_free(root);
     return 0;
 }

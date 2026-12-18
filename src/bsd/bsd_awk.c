@@ -171,13 +171,21 @@ static void awk_eval_expr_str(AwkRuntime *rt, const char *expr, char *out, size_
     ebuf[sizeof(ebuf) - 1] = '\0';
     bsd_trim_ws(ebuf);
 
-    /* Check string literal "..." */
-    if (ebuf[0] == '"' && ebuf[strlen(ebuf) - 1] == '"') {
-        size_t len = strlen(ebuf) - 2;
-        if (len >= max_len) len = max_len - 1;
-        strncpy(out, ebuf + 1, len);
-        out[len] = '\0';
-        return;
+    /* Check string literal "..." (only if no unescaped closing quote inside) */
+    size_t elen = strlen(ebuf);
+    if (elen >= 2 && ebuf[0] == '"' && ebuf[elen - 1] == '"') {
+        bool single_str = true;
+        for (size_t qi = 1; qi + 1 < elen; qi++) {
+            if (ebuf[qi] == '\\' && qi + 2 < elen) { qi++; continue; }
+            if (ebuf[qi] == '"') { single_str = false; break; }
+        }
+        if (single_str) {
+            size_t len = elen - 2;
+            if (len >= max_len) len = max_len - 1;
+            strncpy(out, ebuf + 1, len);
+            out[len] = '\0';
+            return;
+        }
     }
 
     /* Check field variable $0, $1..$NF */
@@ -213,14 +221,25 @@ static void awk_eval_expr_str(AwkRuntime *rt, const char *expr, char *out, size_
         return;
     }
 
-    /* Check arithmetic operator + - * / */
+    /* Check arithmetic operator + - * / % (left-associative, + - lower prec than * / %) */
     char *op = NULL;
     char op_char = '\0';
-    for (char *c = ebuf + 1; *c; c++) {
-        if (*c == '+' || *c == '-' || *c == '*' || *c == '/' || *c == '%') {
+    bool in_q = false;
+    for (char *c = ebuf; *c; c++) {
+        if (*c == '"') { in_q = !in_q; continue; }
+        if (!in_q && c > ebuf && (*c == '+' || *c == '-')) {
             op = c;
             op_char = *c;
-            break;
+        }
+    }
+    if (!op) {
+        in_q = false;
+        for (char *c = ebuf; *c; c++) {
+            if (*c == '"') { in_q = !in_q; continue; }
+            if (!in_q && c > ebuf && (*c == '*' || *c == '/' || *c == '%')) {
+                op = c;
+                op_char = *c;
+            }
         }
     }
     if (op) {
@@ -309,7 +328,13 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
             trim_whitespace(args);
         }
 
-        char *fmt_end = strchr(args, ',');
+        char *fmt_end = NULL;
+        bool in_fq = false;
+        for (char *fc = args; *fc; fc++) {
+            if (*fc == '\\' && fc[1]) { fc++; continue; }
+            if (*fc == '"') in_fq = !in_fq;
+            else if (!in_fq && *fc == ',') { fmt_end = fc; break; }
+        }
         char fmt[256] = {0};
         char *rest = NULL;
         if (fmt_end) {
@@ -344,13 +369,24 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
                 fp++;
                 continue;
             }
+            if (*fp == '%' && fp[1] == '%') {
+                putchar('%');
+                fp += 2;
+                continue;
+            }
             if (*fp == '%' && *(fp + 1)) {
                 char spec[32];
                 int sp_idx = 0;
+                bool bad_spec = false;
                 spec[sp_idx++] = *fp++;
-                while (*fp && !isalpha((unsigned char)*fp) && sp_idx < 30) {
+                while (*fp && !isalpha((unsigned char)*fp) && sp_idx < 26) {
+                    if (*fp == '*' || *fp == '$') bad_spec = true;
                     spec[sp_idx++] = *fp++;
                 }
+                while (*fp == 'l' || *fp == 'h' || *fp == 'z') {
+                    fp++;
+                }
+                if (!*fp || !isalpha((unsigned char)*fp)) break;
                 char conv = *fp++;
                 spec[sp_idx++] = conv;
                 spec[sp_idx] = '\0';
@@ -358,12 +394,19 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
                 if (t_idx < atok_count) {
                     char val[256];
                     awk_eval_expr_str(rt, arg_tokens[t_idx++], val, sizeof(val));
-                    if (conv == 's') {
+                    if (!bad_spec && conv == 's') {
                         printf(spec, val);
-                    } else if (conv == 'd' || conv == 'i') {
+                    } else if (!bad_spec && (conv == 'd' || conv == 'i')) {
                         long long num = _strtoi64(val, NULL, 10);
-                        printf(spec, num);
-                    } else if (conv == 'f' || conv == 'g') {
+                        char lspec[34];
+                        snprintf(lspec, sizeof(lspec), "%.*sll%c", sp_idx - 1, spec, conv);
+                        printf(lspec, num);
+                    } else if (!bad_spec && (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o')) {
+                        unsigned long long num = _strtoui64(val, NULL, 10);
+                        char lspec[34];
+                        snprintf(lspec, sizeof(lspec), "%.*sll%c", sp_idx - 1, spec, conv);
+                        printf(lspec, num);
+                    } else if (!bad_spec && (conv == 'f' || conv == 'g' || conv == 'e')) {
                         double fnum = strtod(val, NULL);
                         printf(spec, fnum);
                     }
@@ -383,8 +426,14 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
         if (lpar && rpar && in_pos > lpar && in_pos < rpar) {
             char var_k[64] = {0};
             char arr_target[64] = {0};
-            strncpy(var_k, lpar + 1, in_pos - (lpar + 1));
-            strncpy(arr_target, in_pos + 4, rpar - (in_pos + 4));
+            size_t vk_len = (size_t)(in_pos - (lpar + 1));
+            if (vk_len >= sizeof(var_k)) vk_len = sizeof(var_k) - 1;
+            memcpy(var_k, lpar + 1, vk_len);
+            var_k[vk_len] = '\0';
+            size_t at_len = (size_t)(rpar - (in_pos + 4));
+            if (at_len >= sizeof(arr_target)) at_len = sizeof(arr_target) - 1;
+            memcpy(arr_target, in_pos + 4, at_len);
+            arr_target[at_len] = '\0';
             trim_whitespace(var_k);
             trim_whitespace(arr_target);
 
@@ -392,6 +441,7 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
             while (*body == ' ' || *body == '\t' || *body == '{') body++;
             char loop_body[256];
             strncpy(loop_body, body, sizeof(loop_body) - 1);
+            loop_body[sizeof(loop_body) - 1] = '\0';
             char *rbr = strrchr(loop_body, '}');
             if (rbr) *rbr = '\0';
             trim_whitespace(loop_body);
@@ -415,7 +465,10 @@ static void awk_exec_statement(AwkRuntime *rt, const char *stmt) {
 
     if (eq) {
         char lhs[128] = {0};
-        strncpy(lhs, s, eq - s);
+        size_t lhs_len = (size_t)(eq - s);
+        if (lhs_len >= sizeof(lhs)) lhs_len = sizeof(lhs) - 1;
+        memcpy(lhs, s, lhs_len);
+        lhs[lhs_len] = '\0';
         trim_whitespace(lhs);
         char *rhs = (assign_type == 1) ? (eq + 1) : (eq + 2);
         trim_whitespace(rhs);
@@ -486,8 +539,9 @@ int cmd_awk(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    AwkRuntime rt;
-    memset(&rt, 0, sizeof(rt));
+    AwkRuntime *rt_ptr = (AwkRuntime *)calloc(1, sizeof(AwkRuntime));
+    if (!rt_ptr) return 1;
+    #define rt (*rt_ptr)
     strcpy(rt.fs, " ");
     strcpy(rt.ofs, " ");
     strcpy(rt.rs, "\n");
@@ -506,24 +560,29 @@ int cmd_awk(Shell *self, int argc, char **argv) {
         } else if (strcmp(arg, "-v") == 0 && i + 1 < argc) {
             char var_arg[256];
             strncpy(var_arg, argv[++i], sizeof(var_arg) - 1);
+            var_arg[sizeof(var_arg) - 1] = '\0';
             char *eq = strchr(var_arg, '=');
             if (eq) {
                 *eq = '\0';
                 awk_set_var_str(&rt, var_arg, eq + 1);
             }
         } else if (strcmp(arg, "-f") == 0 && i + 1 < argc) {
-            FILE *fp = fopen(argv[++i], "r");
+            char win_prog[MAX_PATH];
+            path_to_win32(argv[++i], win_prog, sizeof(win_prog));
+            FILE *fp = fopen(win_prog, "r");
             if (fp) {
-                fseek(fp, 0, SEEK_END);
-                long sz = ftell(fp);
-                fseek(fp, 0, SEEK_SET);
-                char *pbuf = (char *)malloc(sz + 1);
-                if (pbuf) {
-                    size_t n = fread(pbuf, 1, sz, fp);
-                    pbuf[n] = '\0';
-                    free(owned_program);
-                    owned_program = pbuf;
-                    program = pbuf;
+                if (fseek(fp, 0, SEEK_END) == 0) {
+                    long sz = ftell(fp);
+                    if (sz >= 0 && fseek(fp, 0, SEEK_SET) == 0) {
+                        char *pbuf = (char *)malloc((size_t)sz + 1);
+                        if (pbuf) {
+                            size_t n = fread(pbuf, 1, (size_t)sz, fp);
+                            pbuf[n] = '\0';
+                            free(owned_program);
+                            owned_program = pbuf;
+                            program = pbuf;
+                        }
+                    }
                 }
                 fclose(fp);
             }
@@ -537,6 +596,7 @@ int cmd_awk(Shell *self, int argc, char **argv) {
     if (!program) {
         fprintf(stderr, "awk: no program specified\n");
         free(owned_program);
+        free(rt_ptr);
         return 1;
     }
 
@@ -546,6 +606,7 @@ int cmd_awk(Shell *self, int argc, char **argv) {
             char *clean_p = _strdup(program + 1);
             if (!clean_p) {
                 free(owned_program);
+                free(rt_ptr);
                 return 1;
             }
             clean_p[plen - 2] = '\0';
@@ -572,11 +633,16 @@ int cmd_awk(Shell *self, int argc, char **argv) {
                 p++;
                 const char *end_b = strchr(p, '}');
                 if (end_b) {
-                    size_t blen = end_b - p;
+                    size_t blen = (size_t)(end_b - p);
                     if (blen >= sizeof(begin_block)) blen = sizeof(begin_block) - 1;
                     strncpy(begin_block, p, blen);
                     begin_block[blen] = '\0';
                     p = end_b + 1;
+                } else {
+                    fprintf(stderr, "awk: unterminated BEGIN block\n");
+                    free(owned_program);
+                    free(rt_ptr);
+                    return 1;
                 }
             }
         } else if (strncmp(p, "END", 3) == 0) {
@@ -586,11 +652,16 @@ int cmd_awk(Shell *self, int argc, char **argv) {
                 p++;
                 const char *end_b = strchr(p, '}');
                 if (end_b) {
-                    size_t blen = end_b - p;
+                    size_t blen = (size_t)(end_b - p);
                     if (blen >= sizeof(end_block)) blen = sizeof(end_block) - 1;
                     strncpy(end_block, p, blen);
                     end_block[blen] = '\0';
                     p = end_b + 1;
+                } else {
+                    fprintf(stderr, "awk: unterminated END block\n");
+                    free(owned_program);
+                    free(rt_ptr);
+                    return 1;
                 }
             }
         } else {
@@ -600,14 +671,19 @@ int cmd_awk(Shell *self, int argc, char **argv) {
                 p++;
                 const char *end_b = strchr(p, '}');
                 if (end_b) {
-                    size_t blen = end_b - p;
+                    size_t blen = (size_t)(end_b - p);
                     if (blen >= sizeof(main_block)) blen = sizeof(main_block) - 1;
                     strncpy(main_block, p, blen);
                     main_block[blen] = '\0';
                     p = end_b + 1;
+                } else {
+                    fprintf(stderr, "awk: unterminated block\n");
+                    free(owned_program);
+                    free(rt_ptr);
+                    return 1;
                 }
             } else {
-                p++;
+                break;
             }
         }
     }
@@ -670,7 +746,10 @@ int cmd_awk(Shell *self, int argc, char **argv) {
         awk_exec_block(&rt, end_block);
     }
 
+    int ec = rt.exit_code;
     fflush(stdout);
     free(owned_program);
-    return rt.exit_code;
+    #undef rt
+    free(rt_ptr);
+    return ec;
 }

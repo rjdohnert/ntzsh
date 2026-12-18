@@ -206,12 +206,13 @@ static bool parse_sed_command(SedContext *ctx, const char *script) {
         cmd->y_src[y_slen] = '\0';
         p = p_mid + 1;
         const char *p_end = strchr(p, delim);
-        if (p_end) {
-            size_t y_dlen = p_end - p;
-            if (y_dlen >= sizeof(cmd->y_dst)) y_dlen = sizeof(cmd->y_dst) - 1;
-            strncpy(cmd->y_dst, p, y_dlen);
-            cmd->y_dst[y_dlen] = '\0';
-        }
+        if (!p_end) return false;
+        size_t y_dlen = p_end - p;
+        if (y_dlen >= sizeof(cmd->y_dst)) y_dlen = sizeof(cmd->y_dst) - 1;
+        strncpy(cmd->y_dst, p, y_dlen);
+        cmd->y_dst[y_dlen] = '\0';
+    } else {
+        return false;
     }
 
     ctx->cmd_count++;
@@ -235,6 +236,8 @@ static bool sed_match_address(const SedCommand *cmd, int line_num, bool is_eof, 
             regmatch_t pm;
             match = (bsd_regexec(&r, line, 0, &pm, 0) == 0);
             bsd_regfree(&r);
+        } else {
+            match = false;
         }
     }
     return cmd->negate ? !match : match;
@@ -270,7 +273,7 @@ static bool sed_do_subst(const SedCommand *cmd, char **line, bool *sub_done) {
     regmatch_t pmatch[10];
 
     bool any_match = false;
-    while (*src && bsd_regexec(&cmd->reg, src, 10, pmatch, 0) == 0) {
+    while (bsd_regexec(&cmd->reg, src, 10, pmatch, 0) == 0) {
         any_match = true;
         int m_start = pmatch[0].rm_so;
         int m_end = pmatch[0].rm_eo;
@@ -294,8 +297,14 @@ static bool sed_do_subst(const SedCommand *cmd, char **line, bool *sub_done) {
             }
         }
 
-        src += m_end;
-        if (!cmd->global || m_end == 0) break;
+        if (m_end == 0) {
+            if (!cmd->global || *src == '\0') break;
+            if (!sed_append(&out, &out_len, &out_cap, src, 1)) goto fail;
+            src++;
+        } else {
+            src += m_end;
+            if (!cmd->global || *src == '\0') break;
+        }
     }
 
     if (!sed_append(&out, &out_len, &out_cap, src, strlen(src))) goto fail;
@@ -396,8 +405,9 @@ int cmd_sed(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    SedContext ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    SedContext *ctx_heap = (SedContext *)calloc(1, sizeof(SedContext));
+    if (!ctx_heap) return 1;
+    #define ctx (*ctx_heap)
 
     char *files[256];
     int file_count = 0;
@@ -413,14 +423,15 @@ int cmd_sed(Shell *self, int argc, char **argv) {
                 ctx.in_place = true;
                 if (arg[2] != '\0') {
                     strncpy(ctx.inplace_ext, arg + 2, sizeof(ctx.inplace_ext) - 1);
-                } else if (i + 1 < argc && argv[i + 1][0] != '-') {
-                    /* Next arg might be extension */
-                    if (strchr(argv[i + 1], '/') == NULL && strchr(argv[i + 1], 's') == NULL) {
-                        strncpy(ctx.inplace_ext, argv[++i], sizeof(ctx.inplace_ext) - 1);
-                    }
+                } else if (i + 1 < argc && (argv[i + 1][0] == '.' || argv[i + 1][0] == '\0')) {
+                    strncpy(ctx.inplace_ext, argv[++i], sizeof(ctx.inplace_ext) - 1);
                 }
             } else if (strcmp(arg, "-e") == 0 && i + 1 < argc) {
-                parse_sed_command(&ctx, argv[++i]);
+                if (!parse_sed_command(&ctx, argv[++i])) {
+                    fprintf(stderr, "sed: invalid command: %s\n", argv[i]);
+                    free(ctx_heap);
+                    return 1;
+                }
             } else if (strcmp(arg, "-f") == 0 && i + 1 < argc) {
                 FILE *fp = fopen(argv[++i], "r");
                 if (fp) {
@@ -428,7 +439,7 @@ int cmd_sed(Shell *self, int argc, char **argv) {
                     size_t sline_cap = 0;
                     while (sed_read_line(fp, &sline, &sline_cap) > 0) {
                         bsd_trim_ws(sline);
-                        parse_sed_command(&ctx, sline);
+                        if (sline[0] && sline[0] != '#') parse_sed_command(&ctx, sline);
                     }
                     free(sline);
                     fclose(fp);
@@ -436,7 +447,11 @@ int cmd_sed(Shell *self, int argc, char **argv) {
             }
         } else {
             if (ctx.cmd_count == 0) {
-                parse_sed_command(&ctx, arg);
+                if (!parse_sed_command(&ctx, arg)) {
+                    fprintf(stderr, "sed: invalid command: %s\n", arg);
+                    free(ctx_heap);
+                    return 1;
+                }
             } else if (file_count < 256) {
                 files[file_count++] = (char *)arg;
             }
@@ -445,6 +460,7 @@ int cmd_sed(Shell *self, int argc, char **argv) {
 
     if (ctx.cmd_count == 0) {
         fprintf(stderr, "sed: no commands specified\n");
+        free(ctx_heap);
         return 1;
     }
 
@@ -453,6 +469,7 @@ int cmd_sed(Shell *self, int argc, char **argv) {
             fprintf(stderr, "sed: input/output error\n");
             for (int c = 0; c < ctx.cmd_count; c++)
                 if (ctx.cmds[c].reg_compiled) bsd_regfree(&ctx.cmds[c].reg);
+            free(ctx_heap);
             return 2;
         }
     } else {
@@ -489,8 +506,8 @@ int cmd_sed(Shell *self, int argc, char **argv) {
 
                 if (ctx.inplace_ext[0] != '\0') {
                     char backup_path[MAX_PATH];
-                    snprintf(backup_path, sizeof(backup_path), "%s%s", win32_path, ctx.inplace_ext);
-                    if (!MoveFileA(win32_path, backup_path)) {
+                    if (snprintf(backup_path, sizeof(backup_path), "%s%s", win32_path, ctx.inplace_ext) >= (int)sizeof(backup_path) ||
+                        !MoveFileA(win32_path, backup_path)) {
                         fprintf(stderr, "sed: cannot back up %s\n", files[f]);
                         DeleteFileA(temp_path);
                         had_error = true;
@@ -519,6 +536,7 @@ int cmd_sed(Shell *self, int argc, char **argv) {
         if (had_error) {
             for (int c = 0; c < ctx.cmd_count; c++)
                 if (ctx.cmds[c].reg_compiled) bsd_regfree(&ctx.cmds[c].reg);
+            free(ctx_heap);
             return 2;
         }
     }
@@ -526,6 +544,8 @@ int cmd_sed(Shell *self, int argc, char **argv) {
     for (int c = 0; c < ctx.cmd_count; c++) {
         if (ctx.cmds[c].reg_compiled) bsd_regfree(&ctx.cmds[c].reg);
     }
+    #undef ctx
+    free(ctx_heap);
 
     return (fflush(stdout) == 0) ? 0 : 2;
 }

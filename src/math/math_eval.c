@@ -67,6 +67,39 @@ static NumberValue parse_power(MathParser *p);
 static NumberValue parse_unary(MathParser *p);
 static NumberValue parse_primary(MathParser *p);
 
+static NumberValue math_add_vals(NumberValue a, NumberValue b) {
+    if (a.type == NUM_FLOAT || b.type == NUM_FLOAT) {
+        return make_float(to_double(a) + to_double(b));
+    }
+    long long res = 0;
+    if (__builtin_add_overflow(a.ival, b.ival, &res)) {
+        return make_float((double)a.ival + (double)b.ival);
+    }
+    return make_int(res);
+}
+
+static NumberValue math_sub_vals(NumberValue a, NumberValue b) {
+    if (a.type == NUM_FLOAT || b.type == NUM_FLOAT) {
+        return make_float(to_double(a) - to_double(b));
+    }
+    long long res = 0;
+    if (__builtin_sub_overflow(a.ival, b.ival, &res)) {
+        return make_float((double)a.ival - (double)b.ival);
+    }
+    return make_int(res);
+}
+
+static NumberValue math_mul_vals(NumberValue a, NumberValue b) {
+    if (a.type == NUM_FLOAT || b.type == NUM_FLOAT) {
+        return make_float(to_double(a) * to_double(b));
+    }
+    long long res = 0;
+    if (__builtin_mul_overflow(a.ival, b.ival, &res)) {
+        return make_float((double)a.ival * (double)b.ival);
+    }
+    return make_int(res);
+}
+
 static NumberValue call_math_func(const char *name, NumberValue a, NumberValue b, int arg_count, bool *err) {
     double da = to_double(a);
     double db = to_double(b);
@@ -83,7 +116,10 @@ static NumberValue call_math_func(const char *name, NumberValue a, NumberValue b
     }
     if (_stricmp(name, "cbrt") == 0) return make_float(cbrt(da));
     if (_stricmp(name, "abs") == 0 || _stricmp(name, "fabs") == 0) {
-        if (a.type == NUM_INT) return make_int(a.ival < 0 ? -a.ival : a.ival);
+        if (a.type == NUM_INT) {
+            if (a.ival == LLONG_MIN) return make_float(-(double)LLONG_MIN);
+            return make_int(a.ival < 0 ? -a.ival : a.ival);
+        }
         return make_float(fabs(da));
     }
     if (_stricmp(name, "log") == 0) return make_float(log(da));
@@ -213,6 +249,7 @@ static NumberValue parse_unary(MathParser *p) {
         NumberValue v = parse_unary(p);
         p->depth--;
         if (v.type == NUM_FLOAT) return make_float(-v.fval);
+        if (v.ival == LLONG_MIN) return make_float(-(double)v.ival);
         return make_int(-v.ival);
     }
     if (*p->src == '!') {
@@ -257,11 +294,7 @@ static NumberValue parse_mul(MathParser *p) {
         if (*p->src == '*' && *(p->src + 1) != '*') {
             p->src++;
             NumberValue right = parse_power(p);
-            if (left.type == NUM_FLOAT || right.type == NUM_FLOAT) {
-                left = make_float(to_double(left) * to_double(right));
-            } else {
-                left = make_int(left.ival * right.ival);
-            }
+            left = math_mul_vals(left, right);
         } else if (*p->src == '/') {
             p->src++;
             NumberValue right = parse_power(p);
@@ -313,19 +346,11 @@ static NumberValue parse_add(MathParser *p) {
         if (*p->src == '+' && *(p->src + 1) != '+') {
             p->src++;
             NumberValue right = parse_mul(p);
-            if (left.type == NUM_FLOAT || right.type == NUM_FLOAT) {
-                left = make_float(to_double(left) + to_double(right));
-            } else {
-                left = make_int(left.ival + right.ival);
-            }
+            left = math_add_vals(left, right);
         } else if (*p->src == '-' && *(p->src + 1) != '-') {
             p->src++;
             NumberValue right = parse_mul(p);
-            if (left.type == NUM_FLOAT || right.type == NUM_FLOAT) {
-                left = make_float(to_double(left) - to_double(right));
-            } else {
-                left = make_int(left.ival - right.ival);
-            }
+            left = math_sub_vals(left, right);
         } else {
             break;
         }
@@ -342,7 +367,7 @@ static NumberValue parse_shift(MathParser *p) {
             NumberValue right = parse_add(p);
             long long shift = to_long(right);
             if (shift < 0 || shift >= 64) left = make_int(0);
-            else left = make_int(to_long(left) << shift);
+            else left = make_int((long long)((unsigned long long)to_long(left) << shift));
         } else if (p->src[0] == '>' && p->src[1] == '>') {
             p->src += 2;
             NumberValue right = parse_add(p);
@@ -556,22 +581,21 @@ static NumberValue parse_assignment(MathParser *p) {
                 NumberValue old_val = (strchr(old_str, '.') || strchr(old_str, 'e') || strchr(old_str, 'E')) ?
                                       make_float(strtod(old_str, &endp)) : make_int(_strtoi64(old_str, &endp, 0));
                 if (op_type == 2 || op_type == 6) { /* += or ++ */
-                    final_val = (old_val.type == NUM_FLOAT || rhs.type == NUM_FLOAT) ?
-                                make_float(to_double(old_val) + to_double(rhs)) : make_int(old_val.ival + rhs.ival);
+                    final_val = math_add_vals(old_val, rhs);
                 } else if (op_type == 3 || op_type == 7) { /* -= or -- */
-                    final_val = (old_val.type == NUM_FLOAT || rhs.type == NUM_FLOAT) ?
-                                make_float(to_double(old_val) - to_double(rhs)) : make_int(old_val.ival - rhs.ival);
+                    final_val = math_sub_vals(old_val, rhs);
                 } else if (op_type == 4) { /* *= */
-                    final_val = (old_val.type == NUM_FLOAT || rhs.type == NUM_FLOAT) ?
-                                make_float(to_double(old_val) * to_double(rhs)) : make_int(old_val.ival * rhs.ival);
+                    final_val = math_mul_vals(old_val, rhs);
                 } else if (op_type == 5) { /* /= */
                     double r = to_double(rhs);
-                    if (r == 0.0) { p->error = true; return make_float(0.0); }
+                    if (r == 0.0) { p->error = true; p->depth--; return make_float(0.0); }
                     final_val = make_float(to_double(old_val) / r);
                 } else if (op_type == 8) { /* %= */
                     long long r = to_long(rhs);
-                    if (r == 0) { p->error = true; return make_int(0); }
-                    final_val = make_int(to_long(old_val) % r);
+                    long long l = to_long(old_val);
+                    if (r == 0) { p->error = true; p->depth--; return make_int(0); }
+                    if (l == LLONG_MIN && r == -1) final_val = make_int(0);
+                    else final_val = make_int(l % r);
                 } else if (op_type == 9) { /* &= */
                     final_val = make_int(to_long(old_val) & to_long(rhs));
                 } else if (op_type == 10) { /* |= */
@@ -579,9 +603,11 @@ static NumberValue parse_assignment(MathParser *p) {
                 } else if (op_type == 11) { /* ^= */
                     final_val = make_int(to_long(old_val) ^ to_long(rhs));
                 } else if (op_type == 12) { /* <<= */
-                    final_val = make_int(to_long(old_val) << to_long(rhs));
+                    long long sh = to_long(rhs);
+                    final_val = (sh < 0 || sh >= 64) ? make_int(0) : make_int((long long)((unsigned long long)to_long(old_val) << sh));
                 } else if (op_type == 13) { /* >>= */
-                    final_val = make_int(to_long(old_val) >> to_long(rhs));
+                    long long sh = to_long(rhs);
+                    final_val = (sh < 0 || sh >= 64) ? make_int(0) : make_int(to_long(old_val) >> sh);
                 }
             }
             if (p->setter) p->setter(p->ctx, var_name, final_val);
@@ -619,6 +645,7 @@ NumberValue math_eval(const char *expr, MathVarLookupFn lookup_fn, MathVarSetFn 
 }
 
 void math_format_number(NumberValue val, int precision, char *out_buf, size_t max_len) {
+    if (!out_buf || max_len == 0) return;
     if (val.type == NUM_INT) {
         snprintf(out_buf, max_len, "%lld", val.ival);
         return;

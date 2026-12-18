@@ -57,6 +57,7 @@ typedef struct Compiler {
     RegexProgram *prog;
     int sub_counter;
     int err;
+    int depth;
 } Compiler;
 
 static int emit(Compiler *c, unsigned char op) {
@@ -75,8 +76,8 @@ static int emit(Compiler *c, unsigned char op) {
 typedef struct Frag {
     int start;
     int out_count;
-    int out_nodes[8];
-    int out_which[8]; /* 1 for next1, 2 for next2 */
+    int out_nodes[64];
+    int out_which[64]; /* 1 for next1, 2 for next2 */
 } Frag;
 
 static Frag make_frag(int start, int node, int which) {
@@ -105,8 +106,12 @@ static void patch_frag(RegexProgram *prog, const Frag *f, int target) {
     }
 }
 
-static void append_outs(Frag *dst, const Frag *src) {
-    for (int i = 0; i < src->out_count && dst->out_count < 8; i++) {
+static void append_outs(Compiler *c, Frag *dst, const Frag *src) {
+    for (int i = 0; i < src->out_count; i++) {
+        if (dst->out_count >= 64) {
+            c->err = REG_ESPACE;
+            return;
+        }
         dst->out_nodes[dst->out_count] = src->out_nodes[i];
         dst->out_which[dst->out_count] = src->out_which[i];
         dst->out_count++;
@@ -116,7 +121,9 @@ static void append_outs(Frag *dst, const Frag *src) {
 static Frag parse_expr(Compiler *c);
 
 static Frag parse_atom(Compiler *c) {
-    if (*c->src == '\0' || *c->src == ')' || *c->src == '|') return make_frag_empty();
+    if (*c->src == '\0') return make_frag_empty();
+    if ((c->cflags & REG_EXTENDED) && (*c->src == ')' || *c->src == '|')) return make_frag_empty();
+    if (!(c->cflags & REG_EXTENDED) && c->src[0] == '\\' && c->src[1] == ')') return make_frag_empty();
 
     if (*c->src == '^') {
         c->src++;
@@ -142,7 +149,12 @@ static Frag parse_atom(Compiler *c) {
         c->prog->inst[s_start].sub_idx = s_idx;
 
         Frag inner = parse_expr(c);
-        if (*c->src == ')') c->src++;
+        if (*c->src == ')') {
+            c->src++;
+        } else {
+            c->err = REG_EPAREN;
+            return make_frag_empty();
+        }
 
         int s_end = emit(c, OP_SAVE_END);
         c->prog->inst[s_end].sub_idx = s_idx;
@@ -192,7 +204,12 @@ static Frag parse_atom(Compiler *c) {
             int s_start = emit(c, OP_SAVE_START);
             c->prog->inst[s_start].sub_idx = s_idx;
             Frag inner = parse_expr(c);
-            if (c->src[0] == '\\' && c->src[1] == ')') c->src += 2;
+            if (c->src[0] == '\\' && c->src[1] == ')') {
+                c->src += 2;
+            } else {
+                c->err = REG_EPAREN;
+                return make_frag_empty();
+            }
             int s_end = emit(c, OP_SAVE_END);
             c->prog->inst[s_end].sub_idx = s_idx;
             if (inner.start != -1) {
@@ -317,11 +334,13 @@ static Frag parse_piece(Compiler *c) {
             Frag res;
             res.start = branch;
             res.out_count = 0;
-            append_outs(&res, &atom);
-            if (res.out_count < 8) {
+            append_outs(c, &res, &atom);
+            if (res.out_count < 64) {
                 res.out_nodes[res.out_count] = branch;
                 res.out_which[res.out_count] = 2;
                 res.out_count++;
+            } else {
+                c->err = REG_ESPACE;
             }
             return res;
         }
@@ -331,7 +350,9 @@ static Frag parse_piece(Compiler *c) {
 
 static Frag parse_branch(Compiler *c) {
     Frag result = make_frag_empty();
-    while (*c->src && *c->src != '|' && *c->src != ')' && !(c->src[0] == '\\' && c->src[1] == ')')) {
+    while (*c->src) {
+        if ((c->cflags & REG_EXTENDED) && (*c->src == '|' || *c->src == ')')) break;
+        if (!(c->cflags & REG_EXTENDED) && c->src[0] == '\\' && c->src[1] == ')') break;
         Frag piece = parse_piece(c);
         if (piece.start == -1) break;
         if (result.start == -1) {
@@ -349,6 +370,11 @@ static Frag parse_branch(Compiler *c) {
 }
 
 static Frag parse_expr(Compiler *c) {
+    if (c->depth >= 128) {
+        c->err = REG_ESPACE;
+        return make_frag_empty();
+    }
+    c->depth++;
     Frag left = parse_branch(c);
     if ((c->cflags & REG_EXTENDED) && *c->src == '|') {
         c->src++;
@@ -359,10 +385,12 @@ static Frag parse_expr(Compiler *c) {
         Frag res;
         res.start = fork_node;
         res.out_count = 0;
-        append_outs(&res, &left);
-        append_outs(&res, &right);
+        append_outs(c, &res, &left);
+        append_outs(c, &res, &right);
+        c->depth--;
         return res;
     }
+    c->depth--;
     return left;
 }
 
@@ -378,6 +406,7 @@ int bsd_regcomp(regex_t *preg, const char *pattern, int cflags) {
     comp.prog = prog;
     comp.sub_counter = 0;
     comp.err = 0;
+    comp.depth = 0;
 
     int root = emit(&comp, OP_SAVE_START);
     prog->inst[root].sub_idx = 0;
@@ -395,6 +424,10 @@ int bsd_regcomp(regex_t *preg, const char *pattern, int cflags) {
     int end = emit(&comp, OP_SAVE_END);
     prog->inst[end].sub_idx = 0;
     emit(&comp, OP_END);
+    if (comp.err != 0) {
+        free(prog);
+        return comp.err;
+    }
 
     if (body.start != -1) {
         prog->inst[root].next1 = body.start;
@@ -412,6 +445,7 @@ int bsd_regcomp(regex_t *preg, const char *pattern, int cflags) {
 typedef struct MatchState {
     const char *text_start;
     regmatch_t subs[MAX_SUBS];
+    int steps;
 } MatchState;
 
 static bool is_word_char(char ch) {
@@ -420,7 +454,7 @@ static bool is_word_char(char ch) {
 
 static bool exec_node(const RegexProgram *prog, int pc, const char *text, MatchState *st, int cflags, int depth) {
     if (pc < 0) return true;
-    if (depth > 2000) return false;
+    if (depth > 2000 || ++st->steps > 200000) return false;
     const Instruction *inst = &prog->inst[pc];
 
     switch (inst->op) {
@@ -495,7 +529,9 @@ static bool exec_node(const RegexProgram *prog, int pc, const char *text, MatchS
         case OP_BRANCH: {
             MatchState backup = *st;
             if (exec_node(prog, inst->next1, text, st, cflags, depth + 1)) return true;
+            int cur_steps = st->steps;
             *st = backup;
+            st->steps = cur_steps;
             if (inst->next2 != -1) {
                 return exec_node(prog, inst->next2, text, st, cflags, depth + 1);
             }
@@ -530,18 +566,22 @@ int bsd_regexec(const regex_t *preg, const char *string, size_t nmatch, regmatch
 
     MatchState st;
     st.text_start = string;
+    st.steps = 0;
 
     const char *p = string;
     while (true) {
+        st.steps = 0;
         for (int i = 0; i < MAX_SUBS; i++) {
             st.subs[i].rm_so = -1;
             st.subs[i].rm_eo = -1;
         }
 
         if (exec_node(prog, 0, p, &st, preg->cflags, 0)) {
-            for (size_t m = 0; m < nmatch; m++) {
-                if (m < MAX_SUBS) pmatch[m] = st.subs[m];
-                else { pmatch[m].rm_so = -1; pmatch[m].rm_eo = -1; }
+            if (pmatch && nmatch > 0 && !(preg->cflags & REG_NOSUB)) {
+                for (size_t m = 0; m < nmatch; m++) {
+                    if (m < MAX_SUBS) pmatch[m] = st.subs[m];
+                    else { pmatch[m].rm_so = -1; pmatch[m].rm_eo = -1; }
+                }
             }
             return 0; /* Match success */
         }

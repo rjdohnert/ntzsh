@@ -98,14 +98,32 @@ void zsh_array_append(Shell *self, const char *name, int count, char **items) {
 }
 
 void zsh_array_set_elem(Shell *self, const char *name, int idx1, const char *val) {
-    if (idx1 < 1) return;
+    if (idx1 < 1 || idx1 > 65536) return;
     ZshArray *a = get_or_create_array(self, name);
     if (!a) return;
-    while (a->count < idx1) {
-        array_push_item(a, "");
+    if (idx1 > a->cap) {
+        int new_cap = a->cap ? a->cap : 16;
+        while (new_cap < idx1) {
+            if (new_cap > 65536 / 2) {
+                new_cap = idx1;
+                break;
+            }
+            new_cap *= 2;
+        }
+        char **grown = (char **)realloc(a->items, (size_t)new_cap * sizeof(char *));
+        if (!grown) return;
+        a->items = grown;
+        a->cap = new_cap;
     }
+    while (a->count < idx1) {
+        char *empty = _strdup("");
+        if (!empty) return;
+        a->items[a->count++] = empty;
+    }
+    char *dup = _strdup(val ? val : "");
+    if (!dup) return;
     free(a->items[idx1 - 1]);
-    a->items[idx1 - 1] = _strdup(val ? val : "");
+    a->items[idx1 - 1] = dup;
     sync_array_to_env(self, a);
 }
 
@@ -159,8 +177,18 @@ bool zsh_autoload_is_registered(Shell *self, const char *name) {
     return false;
 }
 
+static bool is_safe_autoload_name(const char *name) {
+    if (!name || !*name) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
 static void register_autoload(Shell *self, const char *name, bool ksh_style) {
-    if (!self || !name || !*name) return;
+    if (!self || !is_safe_autoload_name(name)) return;
     for (AutoloadEntry *e = self->autoloads; e; e = e->next) {
         if (strcmp(e->name, name) == 0) {
             e->ksh_style = ksh_style;
@@ -252,7 +280,7 @@ static bool load_script_file(const char *path, char **out_buf) {
 }
 
 bool zsh_autoload_invoke(Shell *self, const char *name, int argc, char **argv, int *out_rc) {
-    if (!self || !name || !zsh_autoload_is_registered(self, name)) return false;
+    if (!self || !is_safe_autoload_name(name) || !zsh_autoload_is_registered(self, name)) return false;
 
     if (strcmp(name, "is-at-least") == 0) {
         *out_rc = builtin_is_at_least(self, argc, argv);
@@ -303,17 +331,25 @@ bool zsh_autoload_invoke(Shell *self, const char *name, int argc, char **argv, i
         if (!nl) { body += strlen(body); break; }
         body = nl + 1;
     }
-    char *argv_node[2] = { _strdup(body), NULL };
-    ASTNode *fn_node = ast_create_cmd(argv_node, 1);
-    free(argv_node[0]);
+    char *body_copy = _strdup(body);
+    char *argv_node[2] = { body_copy, NULL };
+    ASTNode *fn_node = body_copy ? ast_create_cmd(argv_node, 1) : NULL;
+    if (!fn_node) {
+        free(body_copy);
+        free(script);
+        *out_rc = 1;
+        return true;
+    }
     func_table_set(self, name, fn_node);
     free(script);
 
     if (!call_frame_push(self, argc - 1, argv + 1)) {
+        free(body_copy);
         *out_rc = 1;
         return true;
     }
-    *out_rc = ast_execute_script(self, fn_node->cmd.argv[0]);
+    *out_rc = ast_execute_script(self, body_copy);
+    free(body_copy);
     self->is_returning = false;
     call_frame_pop(self);
     return true;
@@ -323,25 +359,38 @@ bool zsh_autoload_invoke(Shell *self, const char *name, int argc, char **argv, i
 /*               PHASE 4: ZSTYLE, COMPADD & COMPSYS CORE                     */
 /* ========================================================================= */
 
-bool zsh_glob_match_pattern(const char *pat, const char *str) {
+static bool zsh_glob_match_internal(const char *pat, const char *str, bool icase) {
     if (!pat || !str) return false;
-    if (*pat == '\0') return *str == '\0';
-    if (*pat == '*') {
-        while (*pat == '*') pat++;
-        if (*pat == '\0') return true;
-        while (*str) {
-            if (zsh_glob_match_pattern(pat, str)) return true;
+    if (strncmp(pat, "(#i)", 4) == 0) {
+        return zsh_glob_match_internal(pat + 4, str, true);
+    }
+    if (pat[0] == '^' && pat[1] != '\0') {
+        return !zsh_glob_match_internal(pat + 1, str, icase);
+    }
+    const char *star_pat = NULL;
+    const char *star_str = NULL;
+    while (*str) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (*pat == '\0') return true;
+            star_pat = pat;
+            star_str = str;
+        } else if (*pat == '?' || (icase ? (tolower((unsigned char)*pat) == tolower((unsigned char)*str)) : (*pat == *str))) {
+            pat++;
             str++;
+        } else if (star_pat) {
+            pat = star_pat;
+            str = ++star_str;
+        } else {
+            return false;
         }
-        return zsh_glob_match_pattern(pat, str);
     }
-    if (*pat == '?' && *str) {
-        return zsh_glob_match_pattern(pat + 1, str + 1);
-    }
-    if (*pat == *str && *str) {
-        return zsh_glob_match_pattern(pat + 1, str + 1);
-    }
-    return false;
+    while (*pat == '*') pat++;
+    return *pat == '\0';
+}
+
+bool zsh_glob_match_pattern(const char *pat, const char *str) {
+    return zsh_glob_match_internal(pat, str, false);
 }
 
 static ZstyleEntry *find_zstyle_match(Shell *self, const char *ctx, const char *style) {
@@ -417,6 +466,7 @@ int builtin_zstyle(Shell *self, int argc, char **argv) {
             free(e->values);
             e->value_count = argc - 3;
             e->values = e->value_count > 0 ? (char **)calloc((size_t)e->value_count, sizeof(char *)) : NULL;
+            if (e->value_count > 0 && !e->values) { e->value_count = 0; return 1; }
             for (int i = 0; i < e->value_count; i++) e->values[i] = _strdup(argv[3 + i]);
             return 0;
         }
@@ -427,6 +477,10 @@ int builtin_zstyle(Shell *self, int argc, char **argv) {
     e->style = _strdup(style);
     e->value_count = argc - 3;
     e->values = e->value_count > 0 ? (char **)calloc((size_t)e->value_count, sizeof(char *)) : NULL;
+    if (!e->pattern || !e->style || (e->value_count > 0 && !e->values)) {
+        free(e->pattern); free(e->style); free(e->values); free(e);
+        return 1;
+    }
     for (int i = 0; i < e->value_count; i++) e->values[i] = _strdup(argv[3 + i]);
     e->next = self->zstyles;
     self->zstyles = e;
@@ -440,6 +494,11 @@ void zsh_compadd_clear(Shell *self) {
         free(self->compadd_items[i].desc);
     }
     self->compadd_count = 0;
+    if (shell_assoc_is_declared(self, "compstate")) {
+        shell_assoc_set(self, "compstate", "nmatches", "0");
+        shell_assoc_set(self, "compstate", "unambiguous", "");
+        shell_assoc_set(self, "compstate", "exact", "");
+    }
 }
 
 static void compadd_push(Shell *self, const char *word, const char *desc) {
@@ -457,6 +516,28 @@ static void compadd_push(Shell *self, const char *word, const char *desc) {
     char nbuf[32];
     snprintf(nbuf, sizeof(nbuf), "%d", self->compadd_count);
     shell_assoc_set(self, "compstate", "nmatches", nbuf);
+
+    /* Update compstate[unambiguous] (LCP) and compstate[exact] */
+    char unamb[NTZSH_MAX_INPUT] = {0};
+    if (self->compadd_count == 1) {
+        strncpy(unamb, word, sizeof(unamb) - 1);
+    } else if (self->compadd_count > 1) {
+        const char *prev_u = shell_assoc_get(self, "compstate", "unambiguous");
+        if (prev_u) {
+            size_t k = 0;
+            while (prev_u[k] && word[k] && prev_u[k] == word[k] && k + 1 < sizeof(unamb)) {
+                unamb[k] = word[k];
+                k++;
+            }
+            unamb[k] = '\0';
+        }
+    }
+    shell_assoc_set(self, "compstate", "unambiguous", unamb);
+
+    char pfx[NTZSH_MAX_INPUT] = {0};
+    if (GetEnvironmentVariableA("PREFIX", pfx, sizeof(pfx)) > 0 && pfx[0] && strcmp(pfx, word) == 0) {
+        shell_assoc_set(self, "compstate", "exact", "accept");
+    }
 }
 
 int builtin_compadd(Shell *self, int argc, char **argv) {
@@ -510,8 +591,18 @@ int builtin_compinit(Shell *self, int argc, char **argv) {
     if (!self) return 0;
     shell_assoc_declare(self, "compstate");
     shell_assoc_set(self, "compstate", "insert", "menu");
+    shell_assoc_set(self, "compstate", "list", "ambiguous");
     shell_assoc_set(self, "compstate", "nmatches", "0");
     shell_assoc_set(self, "compstate", "context", "command");
+    shell_assoc_set(self, "compstate", "exact", "");
+    shell_assoc_set(self, "compstate", "to_end", "match");
+    shell_assoc_set(self, "compstate", "old_list", "");
+    shell_assoc_set(self, "compstate", "restore", "auto");
+    shell_assoc_set(self, "compstate", "quoting", "");
+    shell_assoc_set(self, "compstate", "quote", "");
+    shell_assoc_set(self, "compstate", "unambiguous", "");
+    shell_assoc_set(self, "compstate", "pattern_match", "*");
+    shell_assoc_set(self, "compstate", "vared", "");
     /* Scan $fpath for #compdef files and register them */
     ZshArray *fp = find_array(self, "fpath");
     if (!fp) return 0;
@@ -547,25 +638,172 @@ int builtin_compinit(Shell *self, int argc, char **argv) {
     return 0;
 }
 
+int builtin_compctl(Shell *self, int argc, char **argv) {
+    if (!self) return 1;
+    if (argc < 2 || strcmp(argv[1], "-L") == 0) {
+        const char *filter = (argc >= 3) ? argv[2] : NULL;
+        for (int i = 0; i < self->compdef_count; i++) {
+            if (!filter || strcmp(self->compdefs[i].cmd, filter) == 0) {
+                printf("compctl -s '%s' %s\n", self->compdefs[i].words, self->compdefs[i].cmd);
+            }
+        }
+        return 0;
+    }
+
+    char words_spec[512] = {0};
+    int cmd_start = argc;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-k") == 0 && i + 1 < argc) {
+            ZshArray *arr = find_array(self, argv[++i]);
+            if (arr) {
+                for (int k = 0; k < arr->count; k++) {
+                    if (words_spec[0]) strncat(words_spec, " ", sizeof(words_spec) - strlen(words_spec) - 1);
+                    strncat(words_spec, arr->items[k], sizeof(words_spec) - strlen(words_spec) - 1);
+                }
+            }
+        } else if (strcmp(a, "-s") == 0 && i + 1 < argc) {
+            if (words_spec[0]) strncat(words_spec, " ", sizeof(words_spec) - strlen(words_spec) - 1);
+            strncat(words_spec, argv[++i], sizeof(words_spec) - strlen(words_spec) - 1);
+        } else if (strcmp(a, "-K") == 0 && i + 1 < argc) {
+            snprintf(words_spec, sizeof(words_spec), ":%s", argv[++i]);
+        } else if (strcmp(a, "-g") == 0 && i + 1 < argc) {
+            snprintf(words_spec, sizeof(words_spec), ":_files -g %s", argv[++i]);
+        } else if (strcmp(a, "-f") == 0) {
+            snprintf(words_spec, sizeof(words_spec), ":_files");
+        } else if (strcmp(a, "-/") == 0) {
+            snprintf(words_spec, sizeof(words_spec), ":_files -/");
+        } else if (strcmp(a, "-c") == 0 || strcmp(a, "-v") == 0 || strcmp(a, "-e") == 0 ||
+                   strcmp(a, "-u") == 0 || strcmp(a, "-T") == 0) {
+            /* Accepted legacy compctl flags */
+        } else if (strcmp(a, "--") == 0) {
+            cmd_start = i + 1;
+            break;
+        } else if (a[0] != '-') {
+            cmd_start = i;
+            break;
+        }
+    }
+
+    for (int i = cmd_start; i < argc; i++) {
+        shell_set_compdef(self, argv[i], words_spec);
+    }
+    return 0;
+}
+
 int builtin_describe(Shell *self, int argc, char **argv) {
     if (!self) return 1;
     int idx = 1;
-    if (idx < argc && strcmp(argv[idx], "-t") == 0) idx += 2;
-    if (idx + 1 >= argc) return 1;
-    /* _describe 'desc' arr_name */
-    ZshArray *a = find_array(self, argv[idx + 1]);
-    if (!a) return 1;
-    for (int i = 0; i < a->count; i++) {
-        char *colon = strchr(a->items[i], ':');
-        if (colon) {
-            *colon = '\0';
-            compadd_push(self, a->items[i], colon + 1);
-            *colon = ':';
+    while (idx < argc && argv[idx][0] == '-') {
+        if ((strcmp(argv[idx], "-t") == 0 || strcmp(argv[idx], "-V") == 0 ||
+             strcmp(argv[idx], "-J") == 0 || strcmp(argv[idx], "-o") == 0) && idx + 1 < argc) {
+            idx += 2;
         } else {
-            compadd_push(self, a->items[i], NULL);
+            idx++;
         }
     }
-    return 0;
+    if (idx + 1 >= argc) return 1;
+    /* _describe 'desc' arr_name [desc2 arr2 ...] */
+    int matched_any = 0;
+    while (idx + 1 < argc) {
+        ZshArray *a = find_array(self, argv[idx + 1]);
+        if (a) {
+            matched_any = 1;
+            for (int i = 0; i < a->count; i++) {
+                const char *item = a->items[i];
+                if (!item) continue;
+                /* Split on first unescaped ':' */
+                const char *colon = NULL;
+                for (const char *p = item; *p; p++) {
+                    if (*p == '\\' && *(p + 1) == ':') { p++; continue; }
+                    if (*p == ':') { colon = p; break; }
+                }
+                char key[256];
+                size_t ki = 0;
+                const char *end_k = colon ? colon : (item + strlen(item));
+                for (const char *p = item; p < end_k && ki + 1 < sizeof(key); p++) {
+                    if (*p == '\\' && *(p + 1) == ':') p++;
+                    key[ki++] = *p;
+                }
+                key[ki] = '\0';
+                compadd_push(self, key, (colon && colon[1]) ? (colon + 1) : NULL);
+            }
+        }
+        idx += 2;
+        if (idx < argc && strcmp(argv[idx], "--") == 0) idx++;
+    }
+    return matched_any ? 0 : 1;
+}
+
+static void arguments_exec_action(Shell *self, const char *action, bool set_ctx, bool *state_triggered) {
+    if (!action || !*action) return;
+    while (*action == ' ' || *action == '\t') action++;
+    if (strncmp(action, "->", 2) == 0) {
+        const char *st = action + 2;
+        while (*st == ' ' || *st == '\t') st++;
+        char state_name[128] = {0};
+        size_t slen = 0;
+        while (st[slen] && st[slen] != ' ' && st[slen] != '\t' && slen < sizeof(state_name) - 1) {
+            state_name[slen] = st[slen];
+            slen++;
+        }
+        state_name[slen] = '\0';
+        if (state_name[0]) {
+            SetEnvironmentVariableA("state", state_name);
+            if (self->call_stack) local_var_set(self, "state", state_name);
+            if (set_ctx) {
+                SetEnvironmentVariableA("context", state_name);
+                if (self->call_stack) local_var_set(self, "context", state_name);
+            }
+            if (state_triggered) *state_triggered = true;
+        }
+    } else if (action[0] == '(' && action[1] == '(') {
+        /* ((w1\:d1 w2\:d2)) */
+        char buf[NTZSH_MAX_INPUT];
+        strncpy(buf, action + 2, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+        size_t bl = strlen(buf);
+        if (bl >= 2 && buf[bl - 1] == ')' && buf[bl - 2] == ')') buf[bl - 2] = '\0';
+        char *sp = NULL;
+        char *tok = strtok_s(buf, " \t", &sp);
+        while (tok) {
+            char *c = strstr(tok, "\\:");
+            if (c) {
+                *c = '\0';
+                compadd_push(self, tok, c + 2);
+            } else {
+                compadd_push(self, tok, NULL);
+            }
+            tok = strtok_s(NULL, " \t", &sp);
+        }
+    } else if (action[0] == '(') {
+        /* (word1 word2 ...) */
+        char buf[NTZSH_MAX_INPUT];
+        strncpy(buf, action + 1, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+        char *rp = strrchr(buf, ')');
+        if (rp) *rp = '\0';
+        char *sp = NULL;
+        char *tok = strtok_s(buf, " \t", &sp);
+        while (tok) {
+            compadd_push(self, tok, NULL);
+            tok = strtok_s(NULL, " \t", &sp);
+        }
+    } else if (action[0] != ' ') {
+        /* Function or command action e.g. _files */
+        char buf[NTZSH_MAX_INPUT];
+        strncpy(buf, action, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+        char *a_argv[32];
+        int a_argc = 0;
+        char *sp = NULL;
+        char *tok = strtok_s(buf, " \t", &sp);
+        while (tok && a_argc < 31) {
+            a_argv[a_argc++] = tok;
+            tok = strtok_s(NULL, " \t", &sp);
+        }
+        if (a_argc > 0) shell_execute_argv(self, a_argc, a_argv);
+    }
 }
 
 int builtin_arguments(Shell *self, int argc, char **argv) {
@@ -576,12 +814,25 @@ int builtin_arguments(Shell *self, int argc, char **argv) {
         if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "-S") == 0) continue;
     }
 
+    char cur_buf[32] = {0};
+    GetEnvironmentVariableA("CURRENT", cur_buf, sizeof(cur_buf));
+    int current_idx = cur_buf[0] ? atoi(cur_buf) : 0;
+
     /* Populate $opt_args (assoc) and $line (1-based array) from $words */
     shell_assoc_declare(self, "opt_args");
     ZshArray *warr = find_array(self, "words");
     char *pos_args[NTZSH_MAX_ARGS];
     int pos_cnt = 0;
-    if (warr && warr->count > 1) {
+    const char *prev_word = "";
+    const char *cur_word = "";
+    if (warr && warr->count > 0) {
+        if (current_idx <= 0) current_idx = warr->count;
+        if (current_idx >= 2 && current_idx - 1 <= warr->count) {
+            prev_word = warr->items[current_idx - 2];
+        }
+        if (current_idx >= 1 && current_idx <= warr->count) {
+            cur_word = warr->items[current_idx - 1];
+        }
         for (int wi = 1; wi < warr->count; wi++) {
             const char *w = warr->items[wi];
             if (!w || !*w) continue;
@@ -604,42 +855,76 @@ int builtin_arguments(Shell *self, int argc, char **argv) {
         }
     }
     zsh_array_set(self, "line", pos_cnt, pos_args, false);
-    if (set_context) {
+
+    int active_pos = (cur_word && cur_word[0] == '-') ? 0 : (pos_cnt > 0 ? pos_cnt : 1);
+    if (set_context && active_pos > 0) {
         char ctx_buf[64];
-        snprintf(ctx_buf, sizeof(ctx_buf), "argument-%d", pos_cnt + 1);
+        snprintf(ctx_buf, sizeof(ctx_buf), "argument-%d", active_pos);
         SetEnvironmentVariableA("context", ctx_buf);
         if (self->call_stack) local_var_set(self, "context", ctx_buf);
     }
 
+    bool state_triggered = false;
+    bool opt_arg_matched = false;
+
     for (int i = 1; i < argc; i++) {
         const char *spec = argv[i];
-        if (strcmp(spec, "-C") == 0 || strcmp(spec, "-s") == 0 || strcmp(spec, "-S") == 0) {
+        if (strcmp(spec, "-C") == 0 || strcmp(spec, "-s") == 0 || strcmp(spec, "-S") == 0 || strcmp(spec, "--") == 0) {
             continue;
         }
-        const char *arrow = strstr(spec, "->");
-        if (arrow) {
-            const char *st = arrow + 2;
-            char state_name[128] = {0};
-            size_t slen = 0;
-            while (st[slen] && st[slen] != ' ' && st[slen] != '\t' && slen < sizeof(state_name) - 1) {
-                state_name[slen] = st[slen];
-                slen++;
-            }
-            state_name[slen] = '\0';
-            if (state_name[0]) {
-                SetEnvironmentVariableA("state", state_name);
-                if (self->call_stack) local_var_set(self, "state", state_name);
+        /* Parse and enforce leading exclusion list: (-a -b) */
+        bool excluded = false;
+        if (spec[0] == '(') {
+            const char *rp = strchr(spec, ')');
+            if (rp) {
+                if (warr && warr->count > 1 && rp > spec + 1) {
+                    char excl_buf[256] = {0};
+                    size_t elen = (size_t)(rp - (spec + 1));
+                    if (elen >= sizeof(excl_buf)) elen = sizeof(excl_buf) - 1;
+                    memcpy(excl_buf, spec + 1, elen);
+                    char *sp = NULL;
+                    char *ex = strtok_s(excl_buf, " \t", &sp);
+                    while (ex && !excluded) {
+                        for (int wi = 1; wi < warr->count && wi != current_idx; wi++) {
+                            if (warr->items[wi] && strcmp(warr->items[wi], ex) == 0) {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        ex = strtok_s(NULL, " \t", &sp);
+                    }
+                }
+                spec = rp + 1;
             }
         }
+        if (excluded) continue;
+        if (spec[0] == '*') {
+            spec++;
+            if (spec[0] == ':' && spec[1] == ':') spec += 2;
+        }
+
         if (spec[0] == '-') {
             const char *lb = strchr(spec, '[');
             const char *rb = lb ? strchr(lb + 1, ']') : NULL;
             const char *col = strchr(spec, ':');
             size_t opt_len = lb ? (size_t)(lb - spec) : (col ? (size_t)(col - spec) : strlen(spec));
+            if (opt_len > 0 && (spec[opt_len - 1] == '+' || spec[opt_len - 1] == '=' || spec[opt_len - 1] == '-')) {
+                opt_len--;
+            }
             char opt[128] = {0};
             if (opt_len >= sizeof(opt)) opt_len = sizeof(opt) - 1;
             memcpy(opt, spec, opt_len);
             opt[opt_len] = '\0';
+
+            /* Check if previous word is this option expecting an argument */
+            if (prev_word && opt[0] && strcmp(prev_word, opt) == 0 && col) {
+                const char *col2 = strchr(col + 1, ':');
+                if (col2 && col2[1]) {
+                    opt_arg_matched = true;
+                    arguments_exec_action(self, col2 + 1, set_context, &state_triggered);
+                }
+            }
+
             char desc[128] = {0};
             if (lb && rb && rb > lb + 1) {
                 size_t dlen = (size_t)(rb - (lb + 1));
@@ -648,9 +933,95 @@ int builtin_arguments(Shell *self, int argc, char **argv) {
                 desc[dlen] = '\0';
             }
             compadd_push(self, opt, desc[0] ? desc : NULL);
+        } else if (!opt_arg_matched && (isdigit((unsigned char)spec[0]) || spec[0] == ':')) {
+            /* Positional spec: N:desc:action or :desc:action */
+            int spec_pos = isdigit((unsigned char)spec[0]) ? atoi(spec) : active_pos;
+            const char *col1 = strchr(spec, ':');
+            const char *col2 = col1 ? strchr(col1 + 1, ':') : NULL;
+            if (col2 && col2[1] && spec_pos == active_pos) {
+                arguments_exec_action(self, col2 + 1, set_context, &state_triggered);
+            }
+        } else if (!opt_arg_matched && strstr(spec, "->")) {
+            /* Fallback wildcard *:desc:->state or standalone ->state */
+            const char *col1 = strchr(spec, ':');
+            const char *col2 = col1 ? strchr(col1 + 1, ':') : NULL;
+            const char *act = (col2 && col2[1]) ? (col2 + 1) : strstr(spec, "->");
+            arguments_exec_action(self, act, set_context, &state_triggered);
         }
     }
-    return 0;
+    return state_triggered ? 300 : 0;
+}
+
+int zsh_compsys_complete(Shell *self, const char *buffer, int cursor_pos, const char *prefix) {
+    if (!self || !buffer) return 0;
+    zsh_compadd_clear(self);
+    if (!shell_assoc_is_declared(self, "compstate")) {
+        builtin_compinit(self, 0, NULL);
+    }
+
+    char buf_copy[NTZSH_MAX_INPUT] = {0};
+    int clen = (cursor_pos >= 0 && cursor_pos < (int)sizeof(buf_copy)) ? cursor_pos : (int)sizeof(buf_copy) - 1;
+    memcpy(buf_copy, buffer, (size_t)clen);
+    buf_copy[clen] = '\0';
+
+    bool trailing_ws = (clen > 0 && (buf_copy[clen - 1] == ' ' || buf_copy[clen - 1] == '\t'));
+    char *words[NTZSH_MAX_ARGS];
+    int wcnt = 0;
+    char *sp = NULL;
+    char *tok = strtok_s(buf_copy, " \t", &sp);
+    while (tok && wcnt < NTZSH_MAX_ARGS - 2) {
+        words[wcnt++] = tok;
+        tok = strtok_s(NULL, " \t", &sp);
+    }
+    if (trailing_ws && wcnt < NTZSH_MAX_ARGS - 1) {
+        words[wcnt++] = "";
+    }
+    if (wcnt <= 0) return 0;
+
+    zsh_array_set(self, "words", wcnt, words, false);
+    char cur_s[16];
+    snprintf(cur_s, sizeof(cur_s), "%d", wcnt);
+    SetEnvironmentVariableA("CURRENT", cur_s);
+    SetEnvironmentVariableA("PREFIX", prefix ? prefix : "");
+    SetEnvironmentVariableA("SUFFIX", "");
+    SetEnvironmentVariableA("IPREFIX", "");
+    SetEnvironmentVariableA("ISUFFIX", "");
+
+    bool prev_correct = self->opt_correct;
+    self->opt_correct = false;
+
+    const char *cmd = words[0];
+    const char *spec = NULL;
+    for (int i = 0; i < self->compdef_count; i++) {
+        if (strcmp(self->compdefs[i].cmd, cmd) == 0) {
+            spec = self->compdefs[i].words;
+            break;
+        }
+    }
+
+    if (spec && spec[0]) {
+        if (spec[0] == ':') {
+            char *fn_argv[1] = { (char *)(spec + 1) };
+            shell_execute_argv(self, 1, fn_argv);
+        } else {
+            char spec_copy[512];
+            strncpy(spec_copy, spec, sizeof(spec_copy) - 1);
+            spec_copy[sizeof(spec_copy) - 1] = '\0';
+            char *wsp = NULL;
+            char *w = strtok_s(spec_copy, " \t", &wsp);
+            while (w) {
+                if (!prefix || !*prefix || _strnicmp(w, prefix, strlen(prefix)) == 0) {
+                    compadd_push(self, w, NULL);
+                }
+                w = strtok_s(NULL, " \t", &wsp);
+            }
+        }
+    } else if (func_table_get(self, "_main_complete") || zsh_autoload_is_registered(self, "_main_complete")) {
+        self->vptr->execute_line(self, "_main_complete");
+    }
+
+    self->opt_correct = prev_correct;
+    return self->compadd_count;
 }
 
 int builtin_files(Shell *self, int argc, char **argv) {
@@ -713,12 +1084,7 @@ int builtin_wanted(Shell *self, int argc, char **argv) {
     }
     /* _wanted tag name descr cmd [args...] */
     if (i + 3 >= argc) return 1;
-    char cmd_line[NTZSH_MAX_INPUT] = {0};
-    for (int j = i + 3; j < argc; j++) {
-        if (j > i + 3) strncat(cmd_line, " ", sizeof(cmd_line) - strlen(cmd_line) - 1);
-        strncat(cmd_line, argv[j], sizeof(cmd_line) - strlen(cmd_line) - 1);
-    }
-    return self->vptr->execute_line(self, cmd_line);
+    return shell_execute_argv(self, argc - (i + 3), argv + (i + 3));
 }
 
 int builtin_alternative(Shell *self, int argc, char **argv) {
@@ -740,12 +1106,7 @@ int builtin_message(Shell *self, int argc, char **argv) {
 
 int builtin_call_program(Shell *self, int argc, char **argv) {
     if (!self || argc < 3) return 1;
-    char cmd_line[NTZSH_MAX_INPUT] = {0};
-    for (int i = 2; i < argc; i++) {
-        if (i > 2) strncat(cmd_line, " ", sizeof(cmd_line) - strlen(cmd_line) - 1);
-        strncat(cmd_line, argv[i], sizeof(cmd_line) - strlen(cmd_line) - 1);
-    }
-    return self->vptr->execute_line(self, cmd_line);
+    return shell_execute_argv(self, argc - 2, argv + 2);
 }
 
 int builtin_compset(Shell *self, int argc, char **argv) {
@@ -754,42 +1115,83 @@ int builtin_compset(Shell *self, int argc, char **argv) {
 
     if (strcmp(argv[1], "-P") == 0 && argc >= 3) {
         const char *pat = argv[2];
-        char prefix[NTZSH_MAX_INPUT] = {0};
-        char iprefix[NTZSH_MAX_INPUT] = {0};
-        GetEnvironmentVariableA("PREFIX", prefix, sizeof(prefix));
-        GetEnvironmentVariableA("IPREFIX", iprefix, sizeof(iprefix));
+        char *prefix = (char *)calloc(1, NTZSH_MAX_INPUT);
+        char *iprefix = (char *)calloc(1, NTZSH_MAX_INPUT);
+        char *sub = (char *)calloc(1, NTZSH_MAX_INPUT);
+        if (!prefix || !iprefix || !sub) {
+            free(prefix); free(iprefix); free(sub);
+            return 1;
+        }
+        GetEnvironmentVariableA("PREFIX", prefix, NTZSH_MAX_INPUT);
+        GetEnvironmentVariableA("IPREFIX", iprefix, NTZSH_MAX_INPUT);
         size_t plen = strlen(prefix);
+        if (isdigit((unsigned char)pat[0]) && pat[1] == '\0') {
+            size_t cut = (size_t)atoi(pat);
+            if (cut > 0 && cut <= plen) {
+                size_t ip_len = strlen(iprefix);
+                size_t copy_len = cut;
+                if (copy_len >= NTZSH_MAX_INPUT - ip_len) copy_len = NTZSH_MAX_INPUT - ip_len - 1;
+                if (copy_len > 0) strncat(iprefix, prefix, copy_len);
+                SetEnvironmentVariableA("IPREFIX", iprefix);
+                SetEnvironmentVariableA("PREFIX", prefix + cut);
+                free(prefix); free(iprefix); free(sub);
+                return 0;
+            }
+            free(prefix); free(iprefix); free(sub);
+            return 1;
+        }
         for (size_t cut = plen; cut >= 1; cut--) {
-            char sub[NTZSH_MAX_INPUT];
             memcpy(sub, prefix, cut);
             sub[cut] = '\0';
             if (zsh_glob_match_pattern(pat, sub)) {
-                strncat(iprefix, sub, sizeof(iprefix) - strlen(iprefix) - 1);
+                strncat(iprefix, sub, NTZSH_MAX_INPUT - strlen(iprefix) - 1);
                 SetEnvironmentVariableA("IPREFIX", iprefix);
                 SetEnvironmentVariableA("PREFIX", prefix + cut);
+                free(prefix); free(iprefix); free(sub);
                 return 0;
             }
         }
+        free(prefix); free(iprefix); free(sub);
         return 1;
     }
 
     if (strcmp(argv[1], "-S") == 0 && argc >= 3) {
         const char *pat = argv[2];
-        char suffix[NTZSH_MAX_INPUT] = {0};
-        char isuffix[NTZSH_MAX_INPUT] = {0};
-        GetEnvironmentVariableA("SUFFIX", suffix, sizeof(suffix));
-        GetEnvironmentVariableA("ISUFFIX", isuffix, sizeof(isuffix));
+        char *suffix = (char *)calloc(1, NTZSH_MAX_INPUT);
+        char *isuffix = (char *)calloc(1, NTZSH_MAX_INPUT);
+        char *new_isuf = (char *)calloc(1, NTZSH_MAX_INPUT);
+        if (!suffix || !isuffix || !new_isuf) {
+            free(suffix); free(isuffix); free(new_isuf);
+            return 1;
+        }
+        GetEnvironmentVariableA("SUFFIX", suffix, NTZSH_MAX_INPUT);
+        GetEnvironmentVariableA("ISUFFIX", isuffix, NTZSH_MAX_INPUT);
         size_t slen = strlen(suffix);
-        for (size_t start = 0; start < slen; start++) {
-            if (zsh_glob_match_pattern(pat, suffix + start)) {
-                char new_isuf[NTZSH_MAX_INPUT];
-                snprintf(new_isuf, sizeof(new_isuf), "%s%s", suffix + start, isuffix);
+        if (isdigit((unsigned char)pat[0]) && pat[1] == '\0') {
+            size_t cut = (size_t)atoi(pat);
+            if (cut > 0 && cut <= slen) {
+                size_t start = slen - cut;
+                snprintf(new_isuf, NTZSH_MAX_INPUT, "%s%s", suffix + start, isuffix);
                 suffix[start] = '\0';
                 SetEnvironmentVariableA("ISUFFIX", new_isuf);
                 SetEnvironmentVariableA("SUFFIX", suffix);
+                free(suffix); free(isuffix); free(new_isuf);
+                return 0;
+            }
+            free(suffix); free(isuffix); free(new_isuf);
+            return 1;
+        }
+        for (size_t start = 0; start < slen; start++) {
+            if (zsh_glob_match_pattern(pat, suffix + start)) {
+                snprintf(new_isuf, NTZSH_MAX_INPUT, "%s%s", suffix + start, isuffix);
+                suffix[start] = '\0';
+                SetEnvironmentVariableA("ISUFFIX", new_isuf);
+                SetEnvironmentVariableA("SUFFIX", suffix);
+                free(suffix); free(isuffix); free(new_isuf);
                 return 0;
             }
         }
+        free(suffix); free(isuffix); free(new_isuf);
         return 1;
     }
 
@@ -802,12 +1204,14 @@ int builtin_compset(Shell *self, int argc, char **argv) {
         if (shift > 0 && zsh_array_exists(self, "words")) {
             int len = zsh_array_len(self, "words");
             if (shift >= len) return 1;
-            const char *rem[NTZSH_MAX_ARGS];
+            char *rem[NTZSH_MAX_ARGS];
             int rcnt = 0;
             for (int k = shift + 1; k <= len && rcnt < NTZSH_MAX_ARGS - 1; k++) {
-                rem[rcnt++] = zsh_array_get_elem(self, "words", k);
+                const char *elem = zsh_array_get_elem(self, "words", k);
+                rem[rcnt++] = elem ? _strdup(elem) : _strdup("");
             }
-            zsh_array_set(self, "words", rcnt, (char **)rem, false);
+            zsh_array_set(self, "words", rcnt, rem, false);
+            for (int k = 0; k < rcnt; k++) free(rem[k]);
             cur -= shift;
             if (cur < 1) cur = 1;
             snprintf(cur_buf, sizeof(cur_buf), "%d", cur);
@@ -839,11 +1243,23 @@ int builtin_compquote(Shell *self, int argc, char **argv) {
 }
 
 int builtin_tags(Shell *self, int argc, char **argv) {
-    (void)self;
+    ZstyleEntry *order = self ? find_zstyle_match(self, ":completion:*", "tag-order") : NULL;
     char tags[NTZSH_MAX_INPUT] = {0};
+    if (order && order->value_count > 0) {
+        for (int v = 0; v < order->value_count; v++) {
+            for (int i = 1; i < argc; i++) {
+                if (strcmp(order->values[v], argv[i]) == 0) {
+                    if (tags[0]) strncat(tags, " ", sizeof(tags) - strlen(tags) - 1);
+                    strncat(tags, argv[i], sizeof(tags) - strlen(tags) - 1);
+                }
+            }
+        }
+    }
     for (int i = 1; i < argc; i++) {
-        if (i > 1) strncat(tags, " ", sizeof(tags) - strlen(tags) - 1);
-        strncat(tags, argv[i], sizeof(tags) - strlen(tags) - 1);
+        if (!strstr(tags, argv[i])) {
+            if (tags[0]) strncat(tags, " ", sizeof(tags) - strlen(tags) - 1);
+            strncat(tags, argv[i], sizeof(tags) - strlen(tags) - 1);
+        }
     }
     SetEnvironmentVariableA("NTZSH_COMPSYS_TAGS", tags);
     return 0;
@@ -868,20 +1284,16 @@ int builtin_requested(Shell *self, int argc, char **argv) {
         char copy[NTZSH_MAX_INPUT];
         strncpy(copy, tags, sizeof(copy) - 1);
         copy[sizeof(copy) - 1] = '\0';
-        char *tok = strtok(copy, " ");
+        char *sp = NULL;
+        char *tok = strtok_s(copy, " ", &sp);
         while (tok) {
             if (strcmp(tok, tag) == 0) { found = true; break; }
-            tok = strtok(NULL, " ");
+            tok = strtok_s(NULL, " ", &sp);
         }
         if (!found) return 1;
     }
     if (i + 3 < argc) {
-        char cmd_line[NTZSH_MAX_INPUT] = {0};
-        for (int j = i + 3; j < argc; j++) {
-            if (j > i + 3) strncat(cmd_line, " ", sizeof(cmd_line) - strlen(cmd_line) - 1);
-            strncat(cmd_line, argv[j], sizeof(cmd_line) - strlen(cmd_line) - 1);
-        }
-        return self->vptr->execute_line(self, cmd_line);
+        return shell_execute_argv(self, argc - (i + 3), argv + (i + 3));
     }
     return 0;
 }
@@ -1086,10 +1498,19 @@ int builtin_zpty(Shell *self, int argc, char **argv) {
 
     if (idx >= argc || find_zpty(name)) return 1;
     char cmdline[NTZSH_MAX_INPUT] = {0};
+    size_t clen = 0;
     for (int i = idx; i < argc; i++) {
-        if (i > idx) strncat(cmdline, " ", sizeof(cmdline) - strlen(cmdline) - 1);
-        strncat(cmdline, argv[i], sizeof(cmdline) - strlen(cmdline) - 1);
+        if (i > idx && clen + 1 < sizeof(cmdline)) cmdline[clen++] = ' ';
+        const char *a = argv[i];
+        bool q = (*a == '\0' || strchr(a, ' ') || strchr(a, '\t') || strchr(a, '"'));
+        if (q && clen + 1 < sizeof(cmdline)) cmdline[clen++] = '"';
+        for (const char *p = a; *p && clen + 2 < sizeof(cmdline); p++) {
+            if (*p == '"') cmdline[clen++] = '\\';
+            cmdline[clen++] = *p;
+        }
+        if (q && clen + 1 < sizeof(cmdline)) cmdline[clen++] = '"';
     }
+    cmdline[clen] = '\0';
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE hInR = NULL, hInW = NULL, hOutR = NULL, hOutW = NULL;
     if (!CreatePipe(&hInR, &hInW, &sa, 0) || !CreatePipe(&hOutR, &hOutW, &sa, 0)) {
@@ -1166,9 +1587,85 @@ int builtin_zle(Shell *self, int argc, char **argv) {
         self->zle_widgets = w;
         return 0;
     }
-    if (strcmp(argv[1], "reset-prompt") == 0 || strcmp(argv[1], "redisplay") == 0) {
+    if (strcmp(argv[1], "-M") == 0 && argc >= 3) {
+        SetEnvironmentVariableA("POSTDISPLAY", argv[2]);
         return 0;
     }
+    if (strcmp(argv[1], "-R") == 0 || strcmp(argv[1], "-I") == 0 ||
+        strcmp(argv[1], "reset-prompt") == 0 || strcmp(argv[1], "redisplay") == 0) {
+        return 0;
+    }
+
+    const char *wname = argv[1];
+    for (ZleWidget *w = self->zle_widgets; w; w = w->next) {
+        if (strcmp(w->name, wname) == 0 && strcmp(w->func_name, wname) != 0) {
+            return self->vptr->execute_line(self, w->func_name);
+        }
+    }
+
+    if (!self->zle_active) return 0;
+
+    char buf[NTZSH_MAX_INPUT] = {0};
+    SetLastError(0);
+    DWORD blen_res = GetEnvironmentVariableA("BUFFER", buf, sizeof(buf));
+    if (blen_res == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        strncpy(buf, self->zle_buffer, sizeof(buf) - 1);
+    }
+    char cur_s[16] = {0};
+    int cur = (GetEnvironmentVariableA("CURSOR", cur_s, sizeof(cur_s)) > 0) ? atoi(cur_s) : self->zle_cursor;
+    int blen = (int)strlen(buf);
+    if (cur < 0) cur = 0;
+    if (cur > blen) cur = blen;
+
+    if (strcmp(wname, "self-insert") == 0) {
+        char keys[64] = {0};
+        if (GetEnvironmentVariableA("KEYS", keys, sizeof(keys)) > 0 && keys[0]) {
+            size_t klen = strlen(keys);
+            if ((size_t)blen + klen < sizeof(buf) - 1) {
+                memmove(buf + cur + klen, buf + cur, (size_t)(blen - cur + 1));
+                memcpy(buf + cur, keys, klen);
+                cur += (int)klen;
+            }
+        }
+    } else if (strcmp(wname, "backward-delete-char") == 0) {
+        if (cur > 0) {
+            memmove(buf + cur - 1, buf + cur, (size_t)(blen - cur + 1));
+            cur--;
+        }
+    } else if (strcmp(wname, "delete-char") == 0) {
+        if (cur < blen) {
+            memmove(buf + cur, buf + cur + 1, (size_t)(blen - cur));
+        }
+    } else if (strcmp(wname, "beginning-of-line") == 0) {
+        cur = 0;
+    } else if (strcmp(wname, "end-of-line") == 0) {
+        cur = blen;
+    } else if (strcmp(wname, "forward-char") == 0) {
+        if (cur < blen) cur++;
+    } else if (strcmp(wname, "backward-char") == 0) {
+        if (cur > 0) cur--;
+    } else if (strcmp(wname, "kill-line") == 0) {
+        buf[cur] = '\0';
+    } else if (strcmp(wname, "backward-kill-line") == 0) {
+        memmove(buf, buf + cur, (size_t)(blen - cur + 1));
+        cur = 0;
+    } else if (strcmp(wname, "clear-screen") == 0) {
+        printf("\x1b[2J\x1b[H");
+        fflush(stdout);
+        return 0;
+    }
+
+    SetEnvironmentVariableA("BUFFER", buf);
+    snprintf(cur_s, sizeof(cur_s), "%d", cur);
+    SetEnvironmentVariableA("CURSOR", cur_s);
+    char lbuf[NTZSH_MAX_INPUT] = {0};
+    memcpy(lbuf, buf, (size_t)cur);
+    lbuf[cur] = '\0';
+    SetEnvironmentVariableA("LBUFFER", lbuf);
+    SetEnvironmentVariableA("RBUFFER", buf + cur);
+    strncpy(self->zle_buffer, buf, sizeof(self->zle_buffer) - 1);
+    self->zle_buffer[sizeof(self->zle_buffer) - 1] = '\0';
+    self->zle_cursor = cur;
     return 0;
 }
 
@@ -1187,6 +1684,10 @@ bool zsh_zle_invoke_widget(Shell *self, const char *widget_name,
     self->zle_cursor = *cursor_pos;
 
     SetEnvironmentVariableA("BUFFER", buffer);
+    SetEnvironmentVariableA("PREBUFFER", "");
+    SetEnvironmentVariableA("NUMERIC", "");
+    SetEnvironmentVariableA("MARK", "0");
+    SetEnvironmentVariableA("REGION_ACTIVE", "0");
     SetEnvironmentVariableA("WIDGET", widget_name);
     SetEnvironmentVariableA("LASTWIDGET", self->zle_last_widget);
     char cur_str[16];
@@ -1195,6 +1696,8 @@ bool zsh_zle_invoke_widget(Shell *self, const char *widget_name,
 
     char lbuf[NTZSH_MAX_INPUT] = {0};
     int cp = (*cursor_pos >= 0 && *cursor_pos <= *buf_len) ? *cursor_pos : *buf_len;
+    if (cp < 0) cp = 0;
+    if (cp >= (int)sizeof(lbuf)) cp = (int)sizeof(lbuf) - 1;
     memcpy(lbuf, buffer, (size_t)cp);
     lbuf[cp] = '\0';
     SetEnvironmentVariableA("LBUFFER", lbuf);
@@ -1202,14 +1705,37 @@ bool zsh_zle_invoke_widget(Shell *self, const char *widget_name,
     const char *km = self->keymap_vi ? (self->vi_insert_mode ? "viins" : "vicmd") : "main";
     SetEnvironmentVariableA("KEYMAP", km);
 
+    bool prev_correct = self->opt_correct;
+    self->opt_correct = false;
     self->vptr->execute_line(self, found->func_name);
+    self->opt_correct = prev_correct;
 
-    char new_buf[NTZSH_MAX_INPUT] = {0};
-    if (GetEnvironmentVariableA("BUFFER", new_buf, sizeof(new_buf)) > 0) {
-        strncpy(buffer, new_buf, max_len - 1);
-        buffer[max_len - 1] = '\0';
-        *buf_len = (int)strlen(buffer);
+    char *new_buf = (char *)calloc(1, NTZSH_MAX_INPUT);
+    char *new_lbuf = (char *)calloc(1, NTZSH_MAX_INPUT);
+    char *new_rbuf = (char *)calloc(1, NTZSH_MAX_INPUT);
+    if (new_buf && new_lbuf && new_rbuf) {
+        SetLastError(0);
+        DWORD bres = GetEnvironmentVariableA("BUFFER", new_buf, NTZSH_MAX_INPUT);
+        bool buf_changed = (bres > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND) && (strcmp(new_buf, buffer) != 0);
+        if (buf_changed) {
+            strncpy(buffer, new_buf, max_len - 1);
+            buffer[max_len - 1] = '\0';
+            *buf_len = (int)strlen(buffer);
+        } else {
+            GetEnvironmentVariableA("LBUFFER", new_lbuf, NTZSH_MAX_INPUT);
+            GetEnvironmentVariableA("RBUFFER", new_rbuf, NTZSH_MAX_INPUT);
+            if (strcmp(new_lbuf, lbuf) != 0 || strcmp(new_rbuf, buffer + cp) != 0) {
+                snprintf(buffer, max_len, "%s%s", new_lbuf, new_rbuf);
+                *buf_len = (int)strlen(buffer);
+                *cursor_pos = (int)strlen(new_lbuf);
+                if (*cursor_pos > *buf_len) *cursor_pos = *buf_len;
+            }
+        }
     }
+    free(new_buf);
+    free(new_lbuf);
+    free(new_rbuf);
+
     char new_cur[16] = {0};
     if (GetEnvironmentVariableA("CURSOR", new_cur, sizeof(new_cur)) > 0) {
         int nc = atoi(new_cur);
@@ -1221,6 +1747,7 @@ bool zsh_zle_invoke_widget(Shell *self, const char *widget_name,
     }
 
     strncpy(self->zle_last_widget, widget_name, sizeof(self->zle_last_widget) - 1);
+    self->zle_last_widget[sizeof(self->zle_last_widget) - 1] = '\0';
     self->zle_active = false;
     return true;
 }
@@ -1261,10 +1788,13 @@ void zsh_run_hook_array(Shell *self, const char *hook_array_name, const char *ar
     ZshArray *a = find_array(self, hook_array_name);
     if (!a) return;
     for (int i = 0; i < a->count; i++) {
-        char cmd[NTZSH_MAX_INPUT];
-        if (arg && *arg) snprintf(cmd, sizeof(cmd), "%s \"%s\"", a->items[i], arg);
-        else snprintf(cmd, sizeof(cmd), "%s", a->items[i]);
-        self->vptr->execute_line(self, cmd);
+        if (arg && *arg) {
+            char *hook_argv[2] = { a->items[i], (char *)arg };
+            shell_execute_argv(self, 2, hook_argv);
+        } else {
+            char *hook_argv[1] = { a->items[i] };
+            shell_execute_argv(self, 1, hook_argv);
+        }
     }
 }
 
@@ -1275,6 +1805,7 @@ void zsh_run_hook_array(Shell *self, const char *hook_array_name, const char *ar
 typedef struct OmzGlobMatch {
     char name[MAX_PATH];
     FILETIME mtime;
+    unsigned long long size;
 } OmzGlobMatch;
 
 static int omz_glob_cmp_mtime_desc(const void *a, const void *b) {
@@ -1341,6 +1872,18 @@ static int omz_glob_cmp_name_desc(const void *a, const void *b) {
     return -omz_glob_cmp_name_asc(a, b);
 }
 
+static int omz_glob_cmp_size_asc(const void *a, const void *b) {
+    const OmzGlobMatch *ma = (const OmzGlobMatch *)a;
+    const OmzGlobMatch *mb = (const OmzGlobMatch *)b;
+    if (ma->size < mb->size) return -1;
+    if (ma->size > mb->size) return 1;
+    return _stricmp(ma->name, mb->name);
+}
+
+static int omz_glob_cmp_size_desc(const void *a, const void *b) {
+    return -omz_glob_cmp_size_asc(a, b);
+}
+
 void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool) {
     (void)self;
     char *new_argv[NTZSH_MAX_ARGS];
@@ -1357,8 +1900,9 @@ void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool)
         }
 
         size_t len = strlen(arg);
-        bool only_files = false, only_dirs = false, nullglob = false;
-        bool sort_mtime = false, sort_mtime_asc = false, sort_name = false, sort_name_desc = false, first_only = false;
+        bool only_files = false, only_dirs = false, only_links = false, nullglob = false;
+        bool sort_mtime = false, sort_mtime_asc = false, sort_name = false, sort_name_desc = false;
+        bool sort_size = false, sort_size_asc = false, first_only = false;
         const char *lp = (len >= 4 && arg[len - 1] == ')') ? strrchr(arg, '(') : NULL;
         size_t body_len = len;
         if (lp && (memchr(arg, '*', (size_t)(lp - arg)) || memchr(arg, '?', (size_t)(lp - arg)))) {
@@ -1366,15 +1910,25 @@ void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool)
             size_t qlen = (size_t)(arg + len - 1 - (lp + 1));
             if (qlen > 0 && qlen < sizeof(qual)) {
                 memcpy(qual, lp + 1, qlen);
-                only_files = (strchr(qual, '.') != NULL);
-                only_dirs = (strchr(qual, '/') != NULL);
-                nullglob = (strchr(qual, 'N') != NULL);
-                sort_mtime = (strstr(qual, "om") != NULL);
-                sort_mtime_asc = (strstr(qual, "Om") != NULL);
-                sort_name = (strstr(qual, "on") != NULL);
-                sort_name_desc = (strstr(qual, "On") != NULL);
-                first_only = (strstr(qual, "[1]") != NULL);
-                if (only_files || only_dirs || nullglob || sort_mtime || sort_mtime_asc || sort_name || sort_name_desc || first_only) {
+                const char *qp = qual;
+                bool neg = false;
+                bool recognized = false;
+                while (*qp) {
+                    if (*qp == '^') { neg = !neg; qp++; recognized = true; continue; }
+                    if (*qp == '.') { if (neg) only_dirs = true; else only_files = true; recognized = true; }
+                    else if (*qp == '/') { if (neg) only_files = true; else only_dirs = true; recognized = true; }
+                    else if (*qp == '@') { if (!neg) only_links = true; recognized = true; }
+                    else if (*qp == 'N') { nullglob = true; recognized = true; }
+                    else if (*qp == 'o' && qp[1] == 'm') { sort_mtime = true; qp++; recognized = true; }
+                    else if (*qp == 'O' && qp[1] == 'm') { sort_mtime_asc = true; qp++; recognized = true; }
+                    else if (*qp == 'o' && qp[1] == 'n') { sort_name = true; qp++; recognized = true; }
+                    else if (*qp == 'O' && qp[1] == 'n') { sort_name_desc = true; qp++; recognized = true; }
+                    else if (*qp == 'o' && qp[1] == 'L') { sort_size_asc = true; qp++; recognized = true; }
+                    else if (*qp == 'O' && qp[1] == 'L') { sort_size = true; qp++; recognized = true; }
+                    else if (*qp == '[' && qp[1] == '1' && qp[2] == ']') { first_only = true; qp += 2; recognized = true; }
+                    qp++;
+                }
+                if (recognized) {
                     body_len = (size_t)(lp - arg);
                 }
             }
@@ -1407,12 +1961,12 @@ void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool)
         if (rec) {
             *rec = '\0';
             const char *base = (pat[0] != '\0') ? pat : "";
-            size_t blen = strlen(base);
             char base_clean[MAX_PATH];
             strncpy(base_clean, base, sizeof(base_clean) - 1);
             base_clean[sizeof(base_clean) - 1] = '\0';
-            if (blen > 0 && (base_clean[blen - 1] == '/' || base_clean[blen - 1] == '\\')) {
-                base_clean[blen - 1] = '\0';
+            size_t clen = strlen(base_clean);
+            if (clen > 0 && (base_clean[clen - 1] == '/' || base_clean[clen - 1] == '\\')) {
+                base_clean[clen - 1] = '\0';
             }
             const char *fpat = rec + 3;
             if (!*fpat) fpat = "*";
@@ -1435,14 +1989,17 @@ void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool)
                 do {
                     if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
                     bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    bool is_link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                     if (only_files && is_dir) continue;
                     if (only_dirs && !is_dir) continue;
+                    if (only_links && !is_link) continue;
                     char full_m[MAX_PATH];
                     snprintf(full_m, sizeof(full_m), "%s%s", dir_prefix, fd.cFileName);
                     if (excl_pat && zsh_glob_match_pattern(excl_pat, full_m)) continue;
                     if (mcount < 128) {
                         strncpy(matches[mcount].name, full_m, MAX_PATH - 1);
                         matches[mcount].mtime = fd.ftLastWriteTime;
+                        matches[mcount].size = (((unsigned long long)fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
                         mcount++;
                     }
                 } while (FindNextFileA(hFind, &fd));
@@ -1463,6 +2020,10 @@ void zsh_expand_globs_argv(Shell *self, int *argc, char **argv, char **out_pool)
             qsort(matches, (size_t)mcount, sizeof(OmzGlobMatch), omz_glob_cmp_name_asc);
         } else if (sort_name_desc && mcount > 1) {
             qsort(matches, (size_t)mcount, sizeof(OmzGlobMatch), omz_glob_cmp_name_desc);
+        } else if (sort_size && mcount > 1) {
+            qsort(matches, (size_t)mcount, sizeof(OmzGlobMatch), omz_glob_cmp_size_desc);
+        } else if (sort_size_asc && mcount > 1) {
+            qsort(matches, (size_t)mcount, sizeof(OmzGlobMatch), omz_glob_cmp_size_asc);
         }
         if (!pool) {
             pool = (char *)calloc(NTZSH_MAX_ARGS, MAX_PATH);
@@ -1520,6 +2081,17 @@ void zsh_omz_destroy(Shell *self) {
     free(self->compadd_items);
     self->compadd_items = NULL;
     self->compadd_cap = 0;
+    while (g_zpty_sessions) {
+        ZptySession *n = g_zpty_sessions->next;
+        if (g_zpty_sessions->hStdinWrite) CloseHandle(g_zpty_sessions->hStdinWrite);
+        if (g_zpty_sessions->hStdoutRead) CloseHandle(g_zpty_sessions->hStdoutRead);
+        if (g_zpty_sessions->hProcess) {
+            TerminateProcess(g_zpty_sessions->hProcess, 0);
+            CloseHandle(g_zpty_sessions->hProcess);
+        }
+        free(g_zpty_sessions);
+        g_zpty_sessions = n;
+    }
 }
 
 int builtin_strftime(Shell *self, int argc, char **argv) {
@@ -1536,10 +2108,50 @@ int builtin_strftime(Shell *self, int argc, char **argv) {
     }
     const char *fmt = argv[idx++];
     time_t t = (idx < argc) ? (time_t)_strtoi64(argv[idx], NULL, 10) : time(NULL);
+    char expanded_fmt[256] = {0};
+    size_t ef = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p == '%') {
+            if (p[1] == 's') {
+                int n = snprintf(expanded_fmt + ef, sizeof(expanded_fmt) - ef, "%lld", (long long)t);
+                if (n < 0 || ef + (size_t)n >= sizeof(expanded_fmt)) {
+                    fprintf(stderr, "strftime: format too long\n");
+                    return 1;
+                }
+                ef += (size_t)n;
+                p++;
+                continue;
+            }
+            if (ef + 2 >= sizeof(expanded_fmt)) {
+                fprintf(stderr, "strftime: format too long\n");
+                return 1;
+            }
+            expanded_fmt[ef++] = *p++;
+            if (*p == '#') {
+                if (ef + 2 >= sizeof(expanded_fmt)) {
+                    fprintf(stderr, "strftime: format too long\n");
+                    return 1;
+                }
+                expanded_fmt[ef++] = *p++;
+            }
+            if (!*p || !strchr("aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%", *p)) {
+                fprintf(stderr, "strftime: invalid format specifier\n");
+                return 1;
+            }
+            expanded_fmt[ef++] = *p;
+        } else {
+            if (ef + 1 >= sizeof(expanded_fmt)) {
+                fprintf(stderr, "strftime: format too long\n");
+                return 1;
+            }
+            expanded_fmt[ef++] = *p;
+        }
+    }
+    expanded_fmt[ef] = '\0';
     struct tm *tm_info = localtime(&t);
     char out[256] = {0};
-    if (!tm_info || strftime(out, sizeof(out), fmt, tm_info) == 0) {
-        if (fmt[0] != '\0') return 1;
+    if (!tm_info || strftime(out, sizeof(out), expanded_fmt, tm_info) == 0) {
+        if (expanded_fmt[0] != '\0') return 1;
     }
     if (save_var) {
         SetEnvironmentVariableA(save_var, out);
@@ -1673,7 +2285,17 @@ int builtin_zparseopts(Shell *self, int argc, char **argv) {
     }
     for (int m = 0; m < matched_cnt; m++) free(matched_arr[m]);
 
-    if (delete_matched && self->call_stack && self->call_stack->argv) {
+    if (delete_matched && self->call_stack && self->call_stack->argv && pos_argv == self->call_stack->argv) {
+        for (int i = 0; i < self->call_stack->argc; i++) {
+            bool is_kept = false;
+            for (int k = 0; k < kept_cnt; k++) {
+                if (self->call_stack->argv[i] == kept[k]) {
+                    is_kept = true;
+                    break;
+                }
+            }
+            if (!is_kept) free(self->call_stack->argv[i]);
+        }
         for (int k = 0; k < kept_cnt; k++) {
             self->call_stack->argv[k] = kept[k];
         }

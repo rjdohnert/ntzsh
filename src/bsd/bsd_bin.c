@@ -40,8 +40,14 @@ int cmd_hexdump(Shell *self, int argc, char **argv) {
             else if (strcmp(arg, "-d") == 0) two_byte_dec = true;
             else if (strcmp(arg, "-o") == 0) two_byte_oct = true;
             else if (strcmp(arg, "-x") == 0) two_byte_hex = true;
-            else if (strcmp(arg, "-n") == 0 && i + 1 < argc) length_limit = _strtoi64(argv[++i], NULL, 10);
-            else if (strcmp(arg, "-s") == 0 && i + 1 < argc) skip_bytes = _strtoi64(argv[++i], NULL, 10);
+            else if (strcmp(arg, "-n") == 0 && i + 1 < argc) {
+                length_limit = _strtoi64(argv[++i], NULL, 10);
+                if (length_limit < 0) length_limit = 0;
+            }
+            else if (strcmp(arg, "-s") == 0 && i + 1 < argc) {
+                skip_bytes = _strtoi64(argv[++i], NULL, 10);
+                if (skip_bytes < 0) skip_bytes = 0;
+            }
         } else {
             if (file_count < 64) files[file_count++] = (char *)arg;
         }
@@ -130,7 +136,7 @@ int cmd_hexdump(Shell *self, int argc, char **argv) {
             if (n < 16) break;
         }
 
-        if (offset > 0) {
+        if (total_read > 0) {
             printf("%08llx\n", offset);
         }
 
@@ -281,6 +287,7 @@ int cmd_base64(Shell *self, int argc, char **argv) {
         path_to_win32(out_file, win32_path, sizeof(win32_path));
         out = fopen(win32_path, decode ? "wb" : "w");
         if (!out) {
+            fprintf(stderr, "base64: %s: cannot open for writing\n", out_file);
             if (in != stdin) fclose(in);
             return 1;
         }
@@ -297,13 +304,17 @@ int cmd_base64(Shell *self, int argc, char **argv) {
             if (v < 0) continue;
             quad[count++] = (ch == '=') ? -2 : v;
             if (count == 4) {
+                if (quad[0] < 0 || quad[1] < 0 || (quad[2] == -2 && quad[3] != -2)) {
+                    count = 0;
+                    continue;
+                }
                 unsigned char b0 = (unsigned char)((quad[0] << 2) | ((quad[1] & 0x30) >> 4));
                 fputc(b0, out);
                 if (quad[2] != -2) {
                     unsigned char b1 = (unsigned char)(((quad[1] & 0x0f) << 4) | ((quad[2] & 0x3c) >> 2));
                     fputc(b1, out);
                 }
-                if (quad[3] != -2) {
+                if (quad[2] != -2 && quad[3] != -2) {
                     unsigned char b2 = (unsigned char)(((quad[2] & 0x03) << 6) | quad[3]);
                     fputc(b2, out);
                 }
@@ -414,10 +425,25 @@ int cmd_split(Shell *self, int argc, char **argv) {
             while (written < n) {
                 if (!out || bytes_in_cur >= byte_limit) {
                     if (out) fclose(out);
-                    if (numeric_suffix) snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, suffix_len, part_num++);
-                    else {
-                        char sfx[16] = {0};
+                    if (numeric_suffix) {
+                        long long max_parts = 1;
+                        for (int k = 0; k < suffix_len && max_parts < 100000000LL; k++) max_parts *= 10;
+                        if (part_num >= max_parts) {
+                            fprintf(stderr, "split: output file suffixes exhausted\n");
+                            if (in != stdin) fclose(in);
+                            return 1;
+                        }
+                        snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, suffix_len, part_num++);
+                    } else {
                         int tmp = part_num++;
+                        long long max_parts = 1;
+                        for (int k = 0; k < suffix_len && max_parts < 100000000LL; k++) max_parts *= 26;
+                        if (tmp >= max_parts) {
+                            fprintf(stderr, "split: output file suffixes exhausted\n");
+                            if (in != stdin) fclose(in);
+                            return 1;
+                        }
+                        char sfx[16] = {0};
                         for (int k = suffix_len - 1; k >= 0; k--) {
                             sfx[k] = 'a' + (tmp % 26);
                             tmp /= 26;
@@ -428,7 +454,11 @@ int cmd_split(Shell *self, int argc, char **argv) {
                     path_to_win32(out_name, wpath, sizeof(wpath));
                     out = fopen(wpath, "wb");
                     bytes_in_cur = 0;
-                    if (!out) break;
+                    if (!out) {
+                        fprintf(stderr, "split: cannot open %s\n", out_name);
+                        if (in != stdin) fclose(in);
+                        return 1;
+                    }
                 }
 
                 size_t chunk = n - written;
@@ -447,10 +477,25 @@ int cmd_split(Shell *self, int argc, char **argv) {
         while (fgets(line, sizeof(line), in)) {
             if (!out || lines_in_cur >= line_limit) {
                 if (out) fclose(out);
-                if (numeric_suffix) snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, suffix_len, part_num++);
-                else {
-                    char sfx[16] = {0};
+                if (numeric_suffix) {
+                    long long max_parts = 1;
+                    for (int k = 0; k < suffix_len && max_parts < 100000000LL; k++) max_parts *= 10;
+                    if (part_num >= max_parts) {
+                        fprintf(stderr, "split: output file suffixes exhausted\n");
+                        if (in != stdin) fclose(in);
+                        return 1;
+                    }
+                    snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, suffix_len, part_num++);
+                } else {
                     int tmp = part_num++;
+                    long long max_parts = 1;
+                    for (int k = 0; k < suffix_len && max_parts < 100000000LL; k++) max_parts *= 26;
+                    if (tmp >= max_parts) {
+                        fprintf(stderr, "split: output file suffixes exhausted\n");
+                        if (in != stdin) fclose(in);
+                        return 1;
+                    }
+                    char sfx[16] = {0};
                     for (int k = suffix_len - 1; k >= 0; k--) {
                         sfx[k] = 'a' + (tmp % 26);
                         tmp /= 26;
@@ -461,10 +506,17 @@ int cmd_split(Shell *self, int argc, char **argv) {
                 path_to_win32(out_name, wpath, sizeof(wpath));
                 out = fopen(wpath, "w");
                 lines_in_cur = 0;
-                if (!out) break;
+                if (!out) {
+                    fprintf(stderr, "split: cannot open %s\n", out_name);
+                    if (in != stdin) fclose(in);
+                    return 1;
+                }
             }
             fputs(line, out);
-            lines_in_cur++;
+            size_t llen = strlen(line);
+            if (llen > 0 && line[llen - 1] == '\n') {
+                lines_in_cur++;
+            }
         }
     }
 

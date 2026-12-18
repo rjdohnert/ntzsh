@@ -24,6 +24,11 @@ void func_table_set(Shell *self, const char *name, ASTNode *body) {
         return;
     }
     nf->name = _strdup(name);
+    if (!nf->name) {
+        free(nf);
+        ast_destroy(body);
+        return;
+    }
     nf->body = body;
     nf->next = self->func_table;
     self->func_table = nf;
@@ -86,6 +91,12 @@ bool call_frame_push(Shell *self, int argc, char **argv) {
     cf->prev_pipefail = self->opt_pipefail;
     cf->prev_extended_glob = self->opt_extended_glob;
     cf->prev_ksh_arrays = self->opt_ksh_arrays;
+    cf->prev_nounset = self->opt_nounset;
+    cf->prev_noglob = self->opt_noglob;
+    cf->prev_xtrace = self->opt_xtrace;
+    cf->prev_allexport = self->opt_allexport;
+    cf->prev_noclobber = self->opt_noclobber;
+    cf->prev_sh_word_split = self->opt_sh_word_split;
     cf->prev = self->call_stack;
     self->call_stack = cf;
     return true;
@@ -105,6 +116,12 @@ void call_frame_pop(Shell *self) {
         self->opt_pipefail = cf->prev_pipefail;
         self->opt_extended_glob = cf->prev_extended_glob;
         self->opt_ksh_arrays = cf->prev_ksh_arrays;
+        self->opt_nounset = cf->prev_nounset;
+        self->opt_noglob = cf->prev_noglob;
+        self->opt_xtrace = cf->prev_xtrace;
+        self->opt_allexport = cf->prev_allexport;
+        self->opt_noclobber = cf->prev_noclobber;
+        self->opt_sh_word_split = cf->prev_sh_word_split;
     }
     for (LocalVar *lv = cf->locals; lv;) {
         LocalVar *next = lv->next;
@@ -123,13 +140,13 @@ void call_frame_pop(Shell *self) {
     free(cf);
 }
 
-void local_var_set(Shell *self, const char *name, const char *val) {
-    if (!self || !self->call_stack || !name) return;
+static void local_var_set_depth(Shell *self, const char *name, const char *val, int depth) {
+    if (!self || !self->call_stack || !name || depth > 8) return;
     for (LocalVar *lv = self->call_stack->locals; lv; lv = lv->next) {
         if (strcmp(lv->name, name) == 0) {
             if (lv->is_nameref && lv->val && lv->val[0]) {
                 SetEnvironmentVariableA(lv->val, val ? val : "");
-                local_var_set(self, lv->val, val);
+                local_var_set_depth(self, lv->val, val, depth + 1);
                 return;
             }
             char *copy = _strdup(val ? val : "");
@@ -143,13 +160,9 @@ void local_var_set(Shell *self, const char *name, const char *val) {
     LocalVar *lv = (LocalVar *)calloc(1, sizeof(LocalVar));
     if (!lv) return;
     lv->name = _strdup(name);
+    if (!lv->name) { free(lv); return; }
     lv->val = _strdup(val ? val : "");
-    if (!lv->name || !lv->val) {
-        free(lv->name);
-        free(lv->val);
-        free(lv);
-        return;
-    }
+    if (!lv->val) { free(lv->name); free(lv); return; }
     DWORD env_len = GetEnvironmentVariableA(name, NULL, 0);
     if (env_len > 0) {
         lv->previous_env = (char *)malloc(env_len);
@@ -164,6 +177,10 @@ void local_var_set(Shell *self, const char *name, const char *val) {
     }
     lv->next = self->call_stack->locals;
     self->call_stack->locals = lv;
+}
+
+void local_var_set(Shell *self, const char *name, const char *val) {
+    local_var_set_depth(self, name, val, 0);
 }
 
 void local_var_set_nameref(Shell *self, const char *name, const char *target) {

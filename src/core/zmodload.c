@@ -26,16 +26,44 @@ void zmodload_cleanup_all(Shell *self) {
     self->loaded_modules = NULL;
 }
 
+static bool is_virtual_zsh_module(const char *name) {
+    static const char *const k_vmods[] = {
+        "zsh/datetime", "zsh/parameter", "zsh/zle", "zsh/util",
+        "zsh/zutil", "zsh/mathfunc", "zsh/stat", "zsh/zpty",
+        "zsh/computil", "zsh/complist", "zsh/complete", "zsh/compctl",
+        "zsh/system", "zsh/files", "zsh/pcre", "zsh/termcap",
+        "zsh/terminfo", "zsh/langinfo", "zsh/mapfile", "zsh/sched",
+        "zsh/net/tcp", "zsh/net/socket", "zsh/deltochar", "zsh/clone",
+        "zsh/cap", "zsh/attr", "zsh/curses", NULL
+    };
+    for (int i = 0; k_vmods[i]; i++) {
+        if (_stricmp(name, k_vmods[i]) == 0) return true;
+    }
+    return false;
+}
+
 int cmd_zmodload(Shell *self, int argc, char **argv) {
     if (!self) return 1;
     bool unload = false;  /* -u */
     bool list = false;    /* -l or no args */
+    bool query = false;   /* -e */
     const char *target = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-u") == 0) unload = true;
         else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "-L") == 0) list = true;
+        else if (strcmp(argv[i], "-e") == 0) query = true;
+        else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "-F") == 0) { /* compat */ }
         else if (argv[i][0] != '-') target = argv[i];
+    }
+
+    if (query) {
+        if (!target) return self->loaded_modules ? 0 : 1;
+        if (is_virtual_zsh_module(target)) return 0;
+        for (ZshLoadedModule *c = self->loaded_modules; c; c = c->next) {
+            if (_stricmp(c->name, target) == 0 || _stricmp(c->path, target) == 0) return 0;
+        }
+        return 1;
     }
 
     if (argc == 1 || list) {
@@ -80,14 +108,14 @@ int cmd_zmodload(Shell *self, int argc, char **argv) {
     }
 
     /* Built-in virtual Zsh modules whose capabilities are natively integrated */
-    if (_stricmp(target, "zsh/datetime") == 0 ||
-        _stricmp(target, "zsh/parameter") == 0 ||
-        _stricmp(target, "zsh/zle") == 0 ||
-        _stricmp(target, "zsh/util") == 0 ||
-        _stricmp(target, "zsh/zutil") == 0 ||
-        _stricmp(target, "zsh/mathfunc") == 0 ||
-        _stricmp(target, "zsh/stat") == 0 ||
-        _stricmp(target, "zsh/zpty") == 0) {
+    if (is_virtual_zsh_module(target)) {
+        if (_stricmp(target, "zsh/system") == 0) {
+            shell_assoc_declare(self, "sysparams");
+            char pid_buf[32];
+            snprintf(pid_buf, sizeof(pid_buf), "%lu", (unsigned long)GetCurrentProcessId());
+            shell_assoc_set(self, "sysparams", "pid", pid_buf);
+            shell_assoc_set(self, "sysparams", "ppid", pid_buf);
+        }
         ZshLoadedModule *vmod = (ZshLoadedModule *)calloc(1, sizeof(ZshLoadedModule));
         if (!vmod) return 1;
         strncpy(vmod->name, target, sizeof(vmod->name) - 1);

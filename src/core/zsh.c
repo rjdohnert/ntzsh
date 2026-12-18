@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <time.h>
+#include <locale.h>
 
 /* ========================================================================= */
 /*                          1. UTILITY FUNCTIONS                             */
@@ -92,6 +93,7 @@ bool is_builtin(const char *name) {
         "jobs", "fg", "bg", "stop", "wait",
         "pushd", "popd", "dirs", "bindkey",
         "local", "typeset", "declare", "shopt", "mapfile", "readarray", "return", "break", "continue", "trap", "read", "getopts",
+        ":", "shift", "readonly", "exec", "umask", "times", "hash", "type", "fc", "newgrp",
         "fork", "self-test", "selftest", NULL
     };
     for (int i = 0; builtins[i]; i++) {
@@ -112,10 +114,115 @@ static bool has_batch_ext(const char *path) {
 /*                          5. MATH ENGINE HOOKS                             */
 /* ========================================================================= */
 
+static volatile LONG g_pending_sigint = 0;
+static volatile LONG g_pending_sighup = 0;
+
+static BOOL WINAPI ntzsh_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+        InterlockedExchange(&g_pending_sigint, 1);
+        return TRUE;
+    }
+    if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        InterlockedExchange(&g_pending_sighup, 1);
+        return FALSE;
+    }
+    return FALSE;
+}
+
+void shell_check_pending_traps(Shell *self) {
+    if (!self || self->in_trap) return;
+    if (InterlockedExchange(&g_pending_sigint, 0) != 0) {
+        if (self->trap_int && self->trap_int[0] != '\0') {
+            char *t = _strdup(self->trap_int);
+            if (t) {
+                self->in_trap = true;
+                self->vptr->execute_line(self, t);
+                self->in_trap = false;
+                free(t);
+            }
+        } else if (!self->trap_int) {
+            self->last_exit_code = 130;
+        }
+    }
+    if (InterlockedExchange(&g_pending_sighup, 0) != 0) {
+        if (self->trap_hup && self->trap_hup[0] != '\0') {
+            char *t = _strdup(self->trap_hup);
+            if (t) {
+                self->in_trap = true;
+                self->vptr->execute_line(self, t);
+                self->in_trap = false;
+                free(t);
+            }
+        }
+    }
+    if (self->job_mgr) {
+        int done = job_mgr_notify(self->job_mgr);
+        if (done > 0 && self->trap_chld && self->trap_chld[0] != '\0') {
+            char *t = _strdup(self->trap_chld);
+            if (t) {
+                self->in_trap = true;
+                self->vptr->execute_line(self, t);
+                self->in_trap = false;
+                free(t);
+            }
+        }
+    }
+}
+
+void shell_fire_err_trap(Shell *self, int rc) {
+    if (!self || rc == 0 || self->suppress_errexit || self->in_trap) return;
+    if (self->trap_err && self->trap_err[0] != '\0') {
+        char *t = _strdup(self->trap_err);
+        if (t) {
+            self->in_trap = true;
+            self->vptr->execute_line(self, t);
+            self->in_trap = false;
+            free(t);
+        }
+    }
+}
+
+void shell_traps_enter_subshell(Shell *self, char *saved[10]) {
+    if (!self) return;
+    char **ptrs[10] = {
+        &self->trap_exit, &self->trap_int, &self->trap_term, &self->trap_hup, &self->trap_quit,
+        &self->trap_err, &self->trap_usr1, &self->trap_usr2, &self->trap_alrm, &self->trap_chld
+    };
+    for (int i = 0; i < 10; i++) {
+        saved[i] = *ptrs[i];
+        /* POSIX: subshells reset non-ignored traps, preserve ignored ('') traps */
+        if (*ptrs[i] && (*ptrs[i])[0] == '\0') {
+            *ptrs[i] = _strdup("");
+        } else {
+            *ptrs[i] = NULL;
+        }
+    }
+}
+
+void shell_traps_leave_subshell(Shell *self, char *saved[10]) {
+    if (!self) return;
+    if (self->trap_exit && self->trap_exit[0] != '\0') {
+        char *texit = self->trap_exit;
+        self->trap_exit = NULL;
+        self->vptr->execute_line(self, texit);
+        free(texit);
+    }
+    char **ptrs[10] = {
+        &self->trap_exit, &self->trap_int, &self->trap_term, &self->trap_hup, &self->trap_quit,
+        &self->trap_err, &self->trap_usr1, &self->trap_usr2, &self->trap_alrm, &self->trap_chld
+    };
+    for (int i = 0; i < 10; i++) {
+        free(*ptrs[i]);
+        *ptrs[i] = saved[i];
+        saved[i] = NULL;
+    }
+}
+
 int shell_get_float_precision(Shell *self) {
     (void)self;
-    char buf[16];
-    if (GetEnvironmentVariableA("FLOAT_PRECISION", buf, sizeof(buf)) > 0) {
+    char buf[16] = {0};
+    DWORD len = GetEnvironmentVariableA("FLOAT_PRECISION", buf, sizeof(buf));
+    if (len > 0 && len < sizeof(buf)) {
         return atoi(buf);
     }
     return -1; /* Auto compact %.10g */
@@ -154,8 +261,9 @@ const char *shell_var_lookup(void *ctx, const char *name) {
         return env_buf;
     }
 
-    DWORD len = GetEnvironmentVariableA(name, env_buf, sizeof(env_buf));
-    if (len > 0 && len < sizeof(env_buf)) return env_buf;
+    bool is_set = false;
+    const char *sval = shell_var_get_scalar(self, name, env_buf, sizeof(env_buf), &is_set);
+    if (is_set && sval) return sval;
     return "0";
 }
 
@@ -165,7 +273,7 @@ void shell_var_set(void *ctx, const char *name, NumberValue val) {
     char num_str[64];
     math_format_number(val, shell_get_float_precision(self), num_str, sizeof(num_str));
     if (self && self->call_stack) local_var_set(self, name, num_str);
-    SetEnvironmentVariableA(name, num_str);
+    else shell_var_set_scalar(self, name, num_str, false);
 }
 
 /* ========================================================================= */
@@ -247,7 +355,7 @@ static void append_win32_arg(char *dest, size_t dest_size, const char *arg) {
     size_t cur_len = strlen(dest);
     if (cur_len >= dest_size - 1) return;
 
-    bool needs_quotes = (*arg == '\0') || strchr(arg, ' ') || strchr(arg, '\t') || strchr(arg, '"');
+    bool needs_quotes = (*arg == '\0') || strpbrk(arg, " \t\"&|<>()^%") != NULL;
     char *d = dest + cur_len;
     char *d_end = dest + dest_size - 1;
 
@@ -446,7 +554,11 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
 
         if (strchr(win32_cmd, '\\') != NULL || strchr(argv[0], '/') != NULL) {
             DWORD attr = GetFileAttributesA(win32_cmd);
-            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                fprintf(stderr, "ntzsh: %s: is a directory\n", argv[0]);
+                return 126;
+            }
+            if (attr != INVALID_FILE_ATTRIBUTES) {
                 strncpy(resolved_target, win32_cmd, sizeof(resolved_target) - 1);
                 is_batch = has_batch_ext(resolved_target);
             }
@@ -482,8 +594,16 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
     char cmdline[NTZSH_MAX_INPUT * 2] = {0};
     if (has_shebang) {
         if (has_batch_ext(shebang_interp)) {
-            append_win32_arg(cmdline, sizeof(cmdline), "cmd.exe");
-            strncat(cmdline, " /c ", sizeof(cmdline) - strlen(cmdline) - 1);
+            char *sh_argv[NTZSH_MAX_ARGS];
+            int sh_argc = 0;
+            sh_argv[sh_argc++] = shebang_interp;
+            for (int s = 0; s < shebang_argc && sh_argc < NTZSH_MAX_ARGS - 1; s++) {
+                sh_argv[sh_argc++] = shebang_args[s];
+            }
+            for (int i = 0; i < argc && sh_argc < NTZSH_MAX_ARGS - 1; i++) {
+                sh_argv[sh_argc++] = (i == 0 && resolved_target[0] != '\0') ? resolved_target : argv[i];
+            }
+            return batch_engine_execute_file(self, shebang_interp, sh_argc, sh_argv);
         }
         append_win32_arg(cmdline, sizeof(cmdline), shebang_interp);
         for (int s = 0; s < shebang_argc; s++) {
@@ -514,8 +634,15 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
     }
 
     RedirHandles hdls;
-    bool has_redir = (redir && (redir->has_stdin || redir->has_stdout || redir->has_stderr || redir->stderr_to_stdout || redir->stdout_to_stderr || redir->has_heredoc));
-    if (has_redir) {
+    RedirContext ext_rctx;
+    bool use_crt_redir = (redir && redir->has_ordered_fds);
+    bool has_redir = (redir && !use_crt_redir && (redir->has_stdin || redir->has_stdout || redir->has_stderr || redir->stderr_to_stdout || redir->stdout_to_stderr || redir->has_heredoc));
+    if (use_crt_redir) {
+        memset(&hdls, 0, sizeof(hdls));
+        if (!redir_apply_crt(redir, &ext_rctx)) {
+            return 1;
+        }
+    } else if (has_redir) {
         if (!redir_setup_handles(redir, &hdls)) {
             return 1;
         }
@@ -526,11 +653,11 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
     STARTUPINFOW siW;
     memset(&siW, 0, sizeof(siW));
     siW.cb = sizeof(siW);
-    if (has_redir || pipe_in || pipe_out) {
+    if (use_crt_redir || has_redir || pipe_in || pipe_out) {
         siW.dwFlags |= STARTF_USESTDHANDLES;
-        siW.hStdInput  = pipe_in ? pipe_in : (hdls.h_in ? hdls.h_in : GetStdHandle(STD_INPUT_HANDLE));
-        siW.hStdOutput = pipe_out ? pipe_out : (hdls.h_out ? hdls.h_out : GetStdHandle(STD_OUTPUT_HANDLE));
-        siW.hStdError  = hdls.h_err ? hdls.h_err : GetStdHandle(STD_ERROR_HANDLE);
+        siW.hStdInput  = pipe_in ? pipe_in : (use_crt_redir ? (HANDLE)_get_osfhandle(_fileno(stdin)) : (hdls.h_in ? hdls.h_in : GetStdHandle(STD_INPUT_HANDLE)));
+        siW.hStdOutput = pipe_out ? pipe_out : (use_crt_redir ? (HANDLE)_get_osfhandle(_fileno(stdout)) : (hdls.h_out ? hdls.h_out : GetStdHandle(STD_OUTPUT_HANDLE)));
+        siW.hStdError  = use_crt_redir ? (HANDLE)_get_osfhandle(_fileno(stderr)) : (hdls.h_err ? hdls.h_err : GetStdHandle(STD_ERROR_HANDLE));
     }
 
     wchar_t *wcmdline = (wchar_t *)malloc((strlen(cmdline) + 1) * sizeof(wchar_t));
@@ -541,7 +668,8 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
     free(wcmdline);
 
     if (created) {
-        redir_cleanup_handles(&hdls);
+        if (use_crt_redir) redir_restore_crt(&ext_rctx);
+        else redir_cleanup_handles(&hdls);
         if (out_pi) {
             *out_pi = pi;
             return 0;
@@ -549,8 +677,13 @@ static int execute_external(Shell *self, int argc, char **argv, const RedirInfo 
         return job_mgr_wait_foreground(self->job_mgr, pi.hProcess, pi.hThread, pi.dwProcessId, cmdline);
     }
 
-    redir_cleanup_handles(&hdls);
-    printf("\x1b[31mntzsh: execution failed: %s\x1b[0m\n", argv[0]);
+    DWORD create_err = GetLastError();
+    if (use_crt_redir) redir_restore_crt(&ext_rctx);
+    else redir_cleanup_handles(&hdls);
+    fprintf(stderr, "ntzsh: execution failed: %s\n", argv[0]);
+    if (create_err == ERROR_ACCESS_DENIED || create_err == ERROR_BAD_EXE_FORMAT || create_err == ERROR_ELEVATION_REQUIRED) {
+        return 126;
+    }
     return 127;
 }
 
@@ -615,10 +748,21 @@ static int interactive_correct_command(Shell *self, int *argc, char **argv) {
         } else if (ch == 'e' || ch == 'E') {
             printf("e\n");
             char full_cmd[NTZSH_MAX_INPUT] = {0};
-            for (int i = 0; i < *argc; i++) {
-                strncat(full_cmd, argv[i], sizeof(full_cmd) - strlen(full_cmd) - 2);
-                if (i < *argc - 1) strncat(full_cmd, " ", sizeof(full_cmd) - strlen(full_cmd) - 1);
+            size_t flen = 0;
+            for (int i = 0; i < *argc && flen + 1 < sizeof(full_cmd); i++) {
+                if (i > 0) {
+                    if (flen + 2 >= sizeof(full_cmd)) break;
+                    full_cmd[flen++] = ' ';
+                }
+                int nw = snprintf(full_cmd + flen, sizeof(full_cmd) - flen, "%s", argv[i]);
+                if (nw < 0) break;
+                if ((size_t)nw >= sizeof(full_cmd) - flen) {
+                    flen = sizeof(full_cmd) - 1;
+                    break;
+                }
+                flen += (size_t)nw;
             }
+            full_cmd[flen] = '\0';
             zle_push_line(full_cmd);
             return CORRECT_EDIT;
         } else if (ch == 'a' || ch == 'A' || ch == 3) {
@@ -640,9 +784,18 @@ typedef struct ProcSubst {
 
 static int handle_process_substitutions(Shell *self, char *line, ProcSubst *subs, int max_subs) {
     int count = 0;
-    char out_buf[NTZSH_MAX_INPUT * 2];
+    size_t out_cap = NTZSH_MAX_INPUT * 2;
+    char *out_buf = (char *)malloc(out_cap);
+    char *subcmd = (char *)malloc(NTZSH_MAX_INPUT);
+    char *run_cmd = (char *)malloc(NTZSH_MAX_INPUT * 2);
+    if (!out_buf || !subcmd || !run_cmd) {
+        free(out_buf);
+        free(subcmd);
+        free(run_cmd);
+        return 0;
+    }
     char *dst = out_buf;
-    char *end = out_buf + sizeof(out_buf) - 1;
+    char *end = out_buf + out_cap - 1;
     const char *src = line;
     bool in_single = false;
     bool in_double = false;
@@ -657,10 +810,9 @@ static int handle_process_substitutions(Shell *self, char *line, ProcSubst *subs
         } else if (!in_single && (*src == '<' || *src == '>') && *(src + 1) == '(' && count < max_subs) {
             bool is_in = (*src == '<');
             src += 2;
-            char subcmd[NTZSH_MAX_INPUT];
             size_t si = 0;
             int depth = 1;
-            while (*src && depth > 0 && si < sizeof(subcmd) - 1) {
+            while (*src && depth > 0 && si < NTZSH_MAX_INPUT - 1) {
                 if (*src == '(') depth++;
                 else if (*src == ')') {
                     depth--;
@@ -670,18 +822,22 @@ static int handle_process_substitutions(Shell *self, char *line, ProcSubst *subs
             }
             subcmd[si] = '\0';
 
-            char temp_path[MAX_PATH];
-            GetTempPathA(sizeof(temp_path), temp_path);
-            char temp_file[MAX_PATH];
-            GetTempFileNameA(temp_path, "ntz_ps", 0, temp_file);
+            char temp_path[MAX_PATH] = {0};
+            char temp_file[MAX_PATH] = {0};
+            DWORD tp_len = GetTempPathA(sizeof(temp_path), temp_path);
+            if (tp_len == 0 || tp_len >= sizeof(temp_path) ||
+                GetTempFileNameA(temp_path, "ntz_ps", 0, temp_file) == 0) {
+                break;
+            }
 
             subs[count].is_input = is_in;
             strncpy(subs[count].temp_file, temp_file, sizeof(subs[count].temp_file) - 1);
+            subs[count].temp_file[sizeof(subs[count].temp_file) - 1] = '\0';
             strncpy(subs[count].subcmd, subcmd, sizeof(subs[count].subcmd) - 1);
+            subs[count].subcmd[sizeof(subs[count].subcmd) - 1] = '\0';
 
             if (is_in) {
-                char run_cmd[NTZSH_MAX_INPUT * 2];
-                snprintf(run_cmd, sizeof(run_cmd), "%s > \"%s\"", subcmd, temp_file);
+                snprintf(run_cmd, NTZSH_MAX_INPUT * 2, "%s > \"%s\"", subcmd, temp_file);
                 self->vptr->execute_line(self, run_cmd);
             }
 
@@ -695,18 +851,22 @@ static int handle_process_substitutions(Shell *self, char *line, ProcSubst *subs
     *dst = '\0';
     strncpy(line, out_buf, NTZSH_MAX_INPUT - 1);
     line[NTZSH_MAX_INPUT - 1] = '\0';
+    free(out_buf);
+    free(subcmd);
+    free(run_cmd);
     return count;
 }
 
 static void cleanup_process_substitutions(Shell *self, ProcSubst *subs, int count) {
+    char *run_cmd = (char *)malloc(NTZSH_MAX_INPUT * 2);
     for (int i = 0; i < count; i++) {
-        if (!subs[i].is_input) {
-            char run_cmd[NTZSH_MAX_INPUT * 2];
-            snprintf(run_cmd, sizeof(run_cmd), "%s < \"%s\"", subs[i].subcmd, subs[i].temp_file);
+        if (!subs[i].is_input && run_cmd) {
+            snprintf(run_cmd, NTZSH_MAX_INPUT * 2, "%s < \"%s\"", subs[i].subcmd, subs[i].temp_file);
             self->vptr->execute_line(self, run_cmd);
         }
         DeleteFileA(subs[i].temp_file);
     }
+    free(run_cmd);
 }
 
 /* Extended globbing and OMZ helpers implemented in src/core/zsh_omz.c */
@@ -721,17 +881,24 @@ static int shell_execute_single_command_with_io(Shell *self, char *raw_slice, HA
         free(glob_pool);
         return r;
     }
-    char slice_copy[NTZSH_MAX_INPUT];
-    strncpy(slice_copy, raw_slice, sizeof(slice_copy) - 1);
-    slice_copy[sizeof(slice_copy) - 1] = '\0';
+    char *slice_copy = (char *)malloc(NTZSH_MAX_INPUT);
+    ProcSubst *proc_subs = (ProcSubst *)calloc(16, sizeof(ProcSubst));
+    if (!slice_copy || !proc_subs) {
+        free(slice_copy);
+        free(proc_subs);
+        return 1;
+    }
+    strncpy(slice_copy, raw_slice, NTZSH_MAX_INPUT - 1);
+    slice_copy[NTZSH_MAX_INPUT - 1] = '\0';
 
-    ProcSubst proc_subs[16];
     int count = handle_process_substitutions(self, slice_copy, proc_subs, 16);
     int ret = shell_execute_single_command_with_io_internal(self, slice_copy, pipe_in, pipe_out, out_pi, &glob_pool);
     free(glob_pool);
     if (count > 0) {
         cleanup_process_substitutions(self, proc_subs, count);
     }
+    free(slice_copy);
+    free(proc_subs);
     return ret;
 }
 
@@ -741,21 +908,59 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
 
     /* Subshell environment isolation: ( cmd ) */
     size_t raw_len = strlen(raw_slice);
+    bool is_subshell = false;
     if (raw_len >= 2 && raw_slice[0] == '(' && raw_slice[1] != '(' && raw_slice[raw_len - 1] == ')') {
+        int pdepth = 0;
+        bool in_sq = false, in_dq = false;
+        is_subshell = true;
+        for (size_t k = 0; k < raw_len; k++) {
+            char ch = raw_slice[k];
+            if (ch == '\\' && !in_sq && k + 1 < raw_len) { k++; continue; }
+            if (ch == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+            if (ch == '"' && !in_sq) { in_dq = !in_dq; continue; }
+            if (!in_sq && !in_dq) {
+                if (ch == '(') pdepth++;
+                else if (ch == ')') {
+                    pdepth--;
+                    if (pdepth == 0 && k < raw_len - 1) {
+                        is_subshell = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pdepth != 0) is_subshell = false;
+    }
+    if (is_subshell) {
         char inner[NTZSH_MAX_INPUT];
         size_t in_len = raw_len - 2;
         if (in_len >= sizeof(inner)) in_len = sizeof(inner) - 1;
         strncpy(inner, raw_slice + 1, in_len);
         inner[in_len] = '\0';
 
-        char saved_cwd[MAX_PATH];
-        GetCurrentDirectoryA(sizeof(saved_cwd), saved_cwd);
+        char saved_cwd[MAX_PATH] = {0};
+        DWORD sc_len = GetCurrentDirectoryA(sizeof(saved_cwd), saved_cwd);
+        if (sc_len == 0 || sc_len >= sizeof(saved_cwd)) {
+            strncpy(saved_cwd, self->cwd, sizeof(saved_cwd) - 1);
+            saved_cwd[sizeof(saved_cwd) - 1] = '\0';
+        }
         char *env_snapshot = GetEnvironmentStringsA();
+        ShellVar *vars_snapshot = shell_vars_snapshot(self);
+        bool saved_running = self->running;
+        int saved_exit_code = self->exit_code;
+        char *saved_traps[10] = {0};
+        shell_traps_enter_subshell(self, saved_traps);
 
         int sub_ret = self->vptr->execute_line(self, inner);
 
+        shell_traps_leave_subshell(self, saved_traps);
+        self->running = saved_running;
+        self->exit_code = saved_exit_code;
+        shell_vars_restore(self, vars_snapshot);
+
         SetCurrentDirectoryA(saved_cwd);
         strncpy(self->cwd, saved_cwd, sizeof(self->cwd) - 1);
+        self->cwd[sizeof(self->cwd) - 1] = '\0';
         SetEnvironmentVariableA("PWD", saved_cwd);
 
         if (env_snapshot) {
@@ -822,8 +1027,19 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
     char *argv[NTZSH_MAX_ARGS];
     int argc = parse_arguments(line_buf, argv);
     if (argc == 0) return 0;
-    zsh_expand_globs_argv(self, &argc, argv, out_glob_pool);
-    if (argc == 0) return 0;
+
+    bool is_standalone_assign = (strchr(argv[0], '=') != NULL && !is_builtin(argv[0]) &&
+                                 !is_cmd_builtin_name(argv[0]) && !is_bsd_builtin_name(argv[0]));
+    if (!self->opt_noglob && !is_standalone_assign) {
+        zsh_expand_globs_argv(self, &argc, argv, out_glob_pool);
+        if (argc == 0) return 0;
+    }
+
+    if (self->opt_xtrace) {
+        fprintf(stderr, "+");
+        for (int xi = 0; xi < argc; xi++) fprintf(stderr, " %s", argv[xi]);
+        fprintf(stderr, "\n");
+    }
 
     /* Check Standalone Array Assignment VAR=(val1 val2 ...) or VAR+=(val1 ...) */
     if (strchr(argv[0], '=') != NULL && !is_builtin(argv[0]) && !is_cmd_builtin_name(argv[0]) && !is_bsd_builtin_name(argv[0])) {
@@ -832,35 +1048,47 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
             bool is_append = (eq > argv[0] && *(eq - 1) == '+');
             if (is_append) *(eq - 1) = '\0';
             *eq = '\0';
-            char array_buf[NTZSH_MAX_INPUT] = {0};
+            char *items[NTZSH_MAX_ARGS];
+            char *owned[NTZSH_MAX_ARGS];
+            int icnt = 0;
+            int ocnt = 0;
             if (eq[1] == '(') {
                 const char *first = eq + 2;
-                strncat(array_buf, first, sizeof(array_buf) - strlen(array_buf) - 1);
+                char *copy0 = _strdup(first);
+                if (copy0) {
+                    owned[ocnt++] = copy0;
+                    if (argc == 1) {
+                        char *cp = strrchr(copy0, ')');
+                        if (cp) *cp = '\0';
+                    }
+                    if (copy0[0] != '\0') items[icnt++] = copy0;
+                }
             }
             int start_idx = (eq[1] == '(') ? 1 : 2;
             if (eq[1] == '\0' && argc > 1 && argv[1][0] == '(') {
-                strncat(array_buf, argv[1] + 1, sizeof(array_buf) - strlen(array_buf) - 1);
+                char *copy1 = _strdup(argv[1] + 1);
+                if (copy1) {
+                    owned[ocnt++] = copy1;
+                    if (argc == 2) {
+                        char *cp = strrchr(copy1, ')');
+                        if (cp) *cp = '\0';
+                    }
+                    if (copy1[0] != '\0') items[icnt++] = copy1;
+                }
             }
-            for (int i = start_idx; i < argc; i++) {
-                if (array_buf[0]) strncat(array_buf, " ", sizeof(array_buf) - strlen(array_buf) - 1);
-                strncat(array_buf, argv[i], sizeof(array_buf) - strlen(array_buf) - 1);
-            }
-            char *close_p = strrchr(array_buf, ')');
-            if (close_p) *close_p = '\0';
-            trim_whitespace(array_buf);
-            char *items[NTZSH_MAX_ARGS];
-            int icnt = 0;
-            char arr_copy[NTZSH_MAX_INPUT];
-            strncpy(arr_copy, array_buf, sizeof(arr_copy) - 1);
-            arr_copy[sizeof(arr_copy) - 1] = '\0';
-            char *sp_save = NULL;
-            char *tok_it = strtok_s(arr_copy, " \t", &sp_save);
-            while (tok_it && icnt < NTZSH_MAX_ARGS) {
-                items[icnt++] = tok_it;
-                tok_it = strtok_s(NULL, " \t", &sp_save);
+            for (int i = start_idx; i < argc && icnt < NTZSH_MAX_ARGS; i++) {
+                char *c = _strdup(argv[i]);
+                if (!c) break;
+                owned[ocnt++] = c;
+                if (i == argc - 1) {
+                    char *cp = strrchr(c, ')');
+                    if (cp) *cp = '\0';
+                }
+                if (c[0] != '\0') items[icnt++] = c;
             }
             if (is_append) zsh_array_append(self, argv[0], icnt, items);
             else zsh_array_set(self, argv[0], icnt, items, false);
+            for (int i = 0; i < ocnt; i++) free(owned[i]);
             if (out_pi) { out_pi->hProcess = NULL; out_pi->hThread = NULL; }
             self->last_exit_code = 0;
             return 0;
@@ -897,7 +1125,12 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
                     *lb = '[';
                 } else {
                     const char *target_name = local_var_resolve_nameref(self, argv[i]);
-                    SetEnvironmentVariableA(target_name, eq + 1);
+                    if (!shell_var_set_scalar(self, target_name, eq + 1, !self->opt_posix)) {
+                        *eq = '=';
+                        if (out_pi) { out_pi->hProcess = NULL; out_pi->hThread = NULL; }
+                        self->last_exit_code = 1;
+                        return 1;
+                    }
                     if (self->call_stack) local_var_set(self, target_name, eq + 1);
                 }
                 *eq = '=';
@@ -927,6 +1160,16 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
             for (int i = 0; i < save_n; i++) {
                 char *eq = strchr(argv[i], '=');
                 *eq = '\0';
+                if (shell_var_is_readonly(self, argv[i])) {
+                    fprintf(stderr, "ntzsh: %s: readonly variable\n", argv[i]);
+                    *eq = '=';
+                    for (int j = 0; j < i; j++) {
+                        SetEnvironmentVariableA(saved_names[j], had_saved[j] ? saved_vals[j] : NULL);
+                    }
+                    if (out_pi) { out_pi->hProcess = NULL; out_pi->hThread = NULL; }
+                    self->last_exit_code = 1;
+                    return 1;
+                }
                 strncpy(saved_names[i], argv[i], 127);
                 saved_names[i][127] = '\0';
                 DWORD sl = GetEnvironmentVariableA(saved_names[i], saved_vals[i], sizeof(saved_vals[i]));
@@ -934,15 +1177,18 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
                 SetEnvironmentVariableA(saved_names[i], eq + 1);
                 *eq = '=';
             }
-            char sub_cmd[NTZSH_MAX_INPUT] = {0};
-            for (int i = assign_cnt; i < argc; i++) {
-                if (i > assign_cnt) strncat(sub_cmd, " ", sizeof(sub_cmd) - strlen(sub_cmd) - 1);
-                bool has_sp = (strchr(argv[i], ' ') != NULL || strchr(argv[i], '\t') != NULL || argv[i][0] == '\0');
-                if (has_sp) strncat(sub_cmd, "\"", sizeof(sub_cmd) - strlen(sub_cmd) - 1);
-                strncat(sub_cmd, argv[i], sizeof(sub_cmd) - strlen(sub_cmd) - 1);
-                if (has_sp) strncat(sub_cmd, "\"", sizeof(sub_cmd) - strlen(sub_cmd) - 1);
+            char *sub_cmd = (char *)calloc(1, NTZSH_MAX_INPUT);
+            int sub_rc = 1;
+            if (sub_cmd) {
+                size_t sub_len = 0;
+                for (int i = assign_cnt; i < argc; i++) {
+                    if (!shell_append_quoted_arg(sub_cmd, NTZSH_MAX_INPUT, &sub_len, argv[i], i > assign_cnt)) {
+                        break;
+                    }
+                }
+                sub_rc = self->vptr->execute_line(self, sub_cmd);
+                free(sub_cmd);
             }
-            int sub_rc = self->vptr->execute_line(self, sub_cmd);
             for (int i = 0; i < save_n; i++) {
                 SetEnvironmentVariableA(saved_names[i], had_saved[i] ? saved_vals[i] : NULL);
             }
@@ -955,17 +1201,19 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
     /* Check Alias Substitution */
     const char *resolved_alias = self->alias_mgr->vptr->resolve(self->alias_mgr, argv[0]);
     if (resolved_alias) {
-        char rebuilt[NTZSH_MAX_INPUT];
-        snprintf(rebuilt, sizeof(rebuilt), "%s", resolved_alias);
+        char *rebuilt = (char *)malloc(NTZSH_MAX_INPUT);
+        if (!rebuilt) {
+            self->last_exit_code = 1;
+            return 1;
+        }
+        snprintf(rebuilt, NTZSH_MAX_INPUT, "%s", resolved_alias);
+        size_t rlen = strlen(rebuilt);
         for (int i = 1; i < argc; i++) {
-            strncat(rebuilt, " ", sizeof(rebuilt) - strlen(rebuilt) - 1);
-            bool has_space = (strchr(argv[i], ' ') != NULL || strchr(argv[i], '\t') != NULL);
-            if (has_space) strncat(rebuilt, "\"", sizeof(rebuilt) - strlen(rebuilt) - 1);
-            strncat(rebuilt, argv[i], sizeof(rebuilt) - strlen(rebuilt) - 1);
-            if (has_space) strncat(rebuilt, "\"", sizeof(rebuilt) - strlen(rebuilt) - 1);
+            if (!shell_append_quoted_arg(rebuilt, NTZSH_MAX_INPUT, &rlen, argv[i], true)) break;
         }
         strncpy(line_buf, rebuilt, NTZSH_MAX_INPUT - 1);
         line_buf[NTZSH_MAX_INPUT - 1] = '\0';
+        free(rebuilt);
         argc = parse_arguments(line_buf, argv);
         if (argc == 0) return 0;
     }
@@ -975,6 +1223,17 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
         redir_info_free(&rinfo);
         self->last_exit_code = 1;
         return 1;
+    }
+    rinfo.noclobber = self->opt_noclobber;
+    if (rinfo.has_heredoc && !rinfo.heredoc_quoted && rinfo.heredoc_content && rinfo.heredoc_content[0]) {
+        char *exp_hd = (char *)malloc(NTZSH_MAX_INPUT);
+        if (exp_hd) {
+            shell_expand_variables(self, rinfo.heredoc_content, exp_hd, NTZSH_MAX_INPUT);
+            free(rinfo.heredoc_content);
+            rinfo.heredoc_content = exp_hd;
+            rinfo.heredoc_len = strlen(exp_hd);
+            rinfo.heredoc_cap = NTZSH_MAX_INPUT;
+        }
     }
     if (argc == 0) {
         redir_info_free(&rinfo);
@@ -1009,7 +1268,6 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
             return builtin_which(self, argc - 1, argv + 1);
         }
         bypass_func = true;
-        force_external = true;
         for (int s = 0; s < argc - 1; s++) argv[s] = argv[s + 1];
         argc--;
         argv[argc] = NULL;
@@ -1036,26 +1294,32 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
         if (pipe_in) {
             saved_pipe_in = _dup(_fileno(stdin));
             HANDLE h_dup = NULL;
-            DuplicateHandle(GetCurrentProcess(), pipe_in, GetCurrentProcess(), &h_dup, 0, TRUE, DUPLICATE_SAME_ACCESS);
-            int fd_in = _open_osfhandle((intptr_t)h_dup, _O_RDONLY);
-            if (fd_in >= 0) {
-                _dup2(fd_in, _fileno(stdin));
-                _close(fd_in);
+            if (DuplicateHandle(GetCurrentProcess(), pipe_in, GetCurrentProcess(), &h_dup, 0, TRUE, DUPLICATE_SAME_ACCESS) && h_dup) {
+                int fd_in = _open_osfhandle((intptr_t)h_dup, _O_RDONLY);
+                if (fd_in >= 0) {
+                    _dup2(fd_in, _fileno(stdin));
+                    _close(fd_in);
+                } else {
+                    CloseHandle(h_dup);
+                }
             }
         }
         if (pipe_out) {
             saved_pipe_out = _dup(_fileno(stdout));
             HANDLE h_dup = NULL;
-            DuplicateHandle(GetCurrentProcess(), pipe_out, GetCurrentProcess(), &h_dup, 0, TRUE, DUPLICATE_SAME_ACCESS);
-            int fd_out = _open_osfhandle((intptr_t)h_dup, _O_WRONLY);
-            if (fd_out >= 0) {
-                _dup2(fd_out, _fileno(stdout));
-                _close(fd_out);
+            if (DuplicateHandle(GetCurrentProcess(), pipe_out, GetCurrentProcess(), &h_dup, 0, TRUE, DUPLICATE_SAME_ACCESS) && h_dup) {
+                int fd_out = _open_osfhandle((intptr_t)h_dup, _O_WRONLY);
+                if (fd_out >= 0) {
+                    _dup2(fd_out, _fileno(stdout));
+                    _close(fd_out);
+                } else {
+                    CloseHandle(h_dup);
+                }
             }
         }
 
         RedirContext rctx;
-        bool has_redir = (rinfo.has_stdin || rinfo.has_stdout || rinfo.has_stderr || rinfo.stderr_to_stdout || rinfo.stdout_to_stderr || rinfo.has_heredoc);
+        bool has_redir = (rinfo.has_stdin || rinfo.has_stdout || rinfo.has_stderr || rinfo.stderr_to_stdout || rinfo.stdout_to_stderr || rinfo.has_heredoc || rinfo.extra_fd_count > 0);
         if (has_redir) {
             if (!redir_apply_crt(&rinfo, &rctx)) {
                 redir_info_free(&rinfo);
@@ -1125,24 +1389,30 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
                             size_t fl = strlen(first);
                             if (fl > 0 && first[fl - 1] == ')') {
                                 if (fl > 1) {
-                                    aitems[acnt] = _strdup(first);
-                                    aitems[acnt][fl - 1] = '\0';
-                                    acnt++;
+                                    char *dup = _strdup(first);
+                                    if (dup) {
+                                        dup[fl - 1] = '\0';
+                                        aitems[acnt++] = dup;
+                                    }
                                 }
                             } else {
-                                aitems[acnt++] = _strdup(first);
+                                char *fdup = _strdup(first);
+                                if (fdup) aitems[acnt++] = fdup;
                                 while (i + 1 < argc) {
                                     i++;
                                     size_t tl = strlen(argv[i]);
                                     if (tl > 0 && argv[i][tl - 1] == ')') {
                                         if (tl > 1 && acnt < NTZSH_MAX_ARGS - 1) {
-                                            aitems[acnt] = _strdup(argv[i]);
-                                            aitems[acnt][tl - 1] = '\0';
-                                            acnt++;
+                                            char *dup = _strdup(argv[i]);
+                                            if (dup) {
+                                                dup[tl - 1] = '\0';
+                                                aitems[acnt++] = dup;
+                                            }
                                         }
                                         break;
                                     } else if (acnt < NTZSH_MAX_ARGS - 1) {
-                                        aitems[acnt++] = _strdup(argv[i]);
+                                        char *dup = _strdup(argv[i]);
+                                        if (dup) aitems[acnt++] = dup;
                                     }
                                 }
                             }
@@ -1173,7 +1443,9 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
             if (!call_frame_push(self, argc - 1, argv + 1)) {
                 ret = 1;
             } else {
-                if (uf->body->type == AST_COMMAND && uf->body->cmd.argc == 1) {
+                if (!uf->body) {
+                    ret = 0;
+                } else if (uf->body->type == AST_COMMAND && uf->body->cmd.argc == 1) {
                     ret = ast_execute_script(self, uf->body->cmd.argv[0]);
                 } else {
                     ret = ast_execute(self, uf->body);
@@ -1181,16 +1453,42 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
                 call_frame_pop(self);
                 self->is_returning = false;
             }
+        } else if (strcmp(argv[0], ":") == 0) {
+            ret = 0;
+        } else if (strcmp(argv[0], "exec") == 0) {
+            if (argc == 1) {
+                has_redir = false; /* Keep redirections permanently */
+                ret = 0;
+            } else {
+                char exec_cmd[NTZSH_MAX_INPUT] = {0};
+                size_t elen = 0;
+                for (int ei = 1; ei < argc; ei++) {
+                    if (!shell_append_quoted_arg(exec_cmd, sizeof(exec_cmd), &elen, argv[ei], ei > 1)) break;
+                }
+                ret = self->vptr->execute_line(self, exec_cmd);
+                self->exit_code = ret;
+                self->last_exit_code = ret;
+                self->running = false;
+            }
+        } else if (strcmp(argv[0], "type") == 0 && self->opt_posix) {
+            ret = builtin_type(self, argc, argv);
         } else if (is_cmd_builtin_name(argv[0]))      ret = dispatch_cmd_builtin(self, argc, argv);
         else if (is_bsd_builtin_name(argv[0]))        ret = dispatch_bsd_builtin(self, argc, argv);
         else if (_stricmp(argv[0], "set") == 0) {
-            if (argc >= 2 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "+e") == 0 ||
-                              strcmp(argv[1], "-o") == 0 || strcmp(argv[1], "+o") == 0)) {
-                ret = builtin_setopt(self, argc, argv);
+            if ((argc == 1 && self->opt_posix) ||
+                (argc >= 2 && (argv[1][0] == '-' || argv[1][0] == '+'))) {
+                ret = builtin_set(self, argc, argv);
             } else {
                 ret = batch_builtin_set(self, argc, argv);
             }
         }
+        else if (strcmp(argv[0], "shift") == 0)         ret = builtin_shift(self, argc, argv);
+        else if (strcmp(argv[0], "readonly") == 0)      ret = builtin_readonly(self, argc, argv);
+        else if (strcmp(argv[0], "umask") == 0)         ret = builtin_umask(self, argc, argv);
+        else if (strcmp(argv[0], "times") == 0)         ret = builtin_times(self, argc, argv);
+        else if (strcmp(argv[0], "hash") == 0)          ret = builtin_hash(self, argc, argv);
+        else if (strcmp(argv[0], "fc") == 0)            ret = builtin_fc(self, argc, argv);
+        else if (strcmp(argv[0], "newgrp") == 0)        ret = builtin_newgrp(self, argc, argv);
         else if (_stricmp(argv[0], "call") == 0) {
             ret = (argc > 1) ? batch_engine_execute_file(self, argv[1], argc - 2, argv + 2) : 0;
         }
@@ -1215,7 +1513,8 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
         else if (strcmp(argv[0], "emulate") == 0)   ret = builtin_emulate(self, argc, argv);
         else if (strcmp(argv[0], "psox") == 0)      ret = builtin_psox(self, argc, argv);
         else if (strcmp(argv[0], "wt") == 0 || strcmp(argv[0], "terminal") == 0) ret = builtin_wt(self, argc, argv);
-        else if (strcmp(argv[0], "compdef") == 0 || strcmp(argv[0], "compctl") == 0) ret = builtin_compdef(self, argc, argv);
+        else if (strcmp(argv[0], "compdef") == 0)     ret = builtin_compdef(self, argc, argv);
+        else if (strcmp(argv[0], "compctl") == 0)     ret = builtin_compctl(self, argc, argv);
         else if (strcmp(argv[0], "autoload") == 0)     ret = builtin_autoload(self, argc, argv);
         else if (strcmp(argv[0], "zstyle") == 0)       ret = builtin_zstyle(self, argc, argv);
         else if (strcmp(argv[0], "zle") == 0)          ret = builtin_zle(self, argc, argv);
@@ -1410,12 +1709,21 @@ static int shell_execute_single_command_with_io_internal(Shell *self, char *raw_
     char win32_test[MAX_PATH];
     path_to_win32(argv[0], win32_test, sizeof(win32_test));
     DWORD attr = GetFileAttributesA(win32_test);
-    if (self->opt_autocd && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        char prev[MAX_PATH];
-        GetCurrentDirectoryA(MAX_PATH, prev);
+    if (self->opt_autocd && !self->opt_posix && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        char prev[MAX_PATH] = {0};
+        DWORD plen = GetCurrentDirectoryA(MAX_PATH, prev);
+        if (plen == 0 || plen >= MAX_PATH) {
+            strncpy(prev, self->cwd, sizeof(prev) - 1);
+            prev[sizeof(prev) - 1] = '\0';
+        }
         if (SetCurrentDirectoryA(win32_test)) {
             strncpy(self->oldpwd, prev, sizeof(self->oldpwd) - 1);
-            GetCurrentDirectoryA(MAX_PATH, self->cwd);
+            self->oldpwd[sizeof(self->oldpwd) - 1] = '\0';
+            DWORD clen = GetCurrentDirectoryA(MAX_PATH, self->cwd);
+            if (clen == 0 || clen >= MAX_PATH) {
+                strncpy(self->cwd, win32_test, sizeof(self->cwd) - 1);
+                self->cwd[sizeof(self->cwd) - 1] = '\0';
+            }
             SetEnvironmentVariableA("PWD", self->cwd);
             SetEnvironmentVariableA("OLDPWD", self->oldpwd);
             if (out_pi) { out_pi->hProcess = NULL; out_pi->hThread = NULL; }
@@ -1474,6 +1782,18 @@ int shell_execute_pipeline(Shell *self, char *cmd_slice) {
     trim_whitespace(cmd_slice);
     if (*cmd_slice == '\0' || *cmd_slice == '#') return 0;
 
+    if (cmd_slice[0] == '!' && (cmd_slice[1] == ' ' || cmd_slice[1] == '\t')) {
+        char *rest = cmd_slice + 1;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        bool prev_sup = self->suppress_errexit;
+        self->suppress_errexit = true;
+        int rc = shell_execute_pipeline(self, rest);
+        self->suppress_errexit = prev_sup;
+        int neg = (rc == 0) ? 1 : 0;
+        self->last_exit_code = neg;
+        return neg;
+    }
+
     /* Check if pipe operator | exists outside quotes */
     char *stages[32];
     int stage_count = 0;
@@ -1485,45 +1805,61 @@ int shell_execute_pipeline(Shell *self, char *cmd_slice) {
     bool in_double = false;
     int paren_depth = 0;
 
+    char *c_end = current_stage + sizeof(current_stage) - 1;
+    bool stage_limit_hit = false;
+
     while (*p) {
         if (*p == '\\' && *(p + 1) && !in_single) {
-            *c++ = *p++;
-            *c++ = *p++;
+            if (c < c_end) *c++ = *p++; else p++;
+            if (c < c_end) *c++ = *p++; else p++;
         } else if (*p == '\'' && !in_double) {
             in_single = !in_single;
-            *c++ = *p++;
+            if (c < c_end) *c++ = *p++; else p++;
         } else if (*p == '"' && !in_single) {
             in_double = !in_double;
-            *c++ = *p++;
+            if (c < c_end) *c++ = *p++; else p++;
         } else if (*p == '(' && !in_single && !in_double) {
             paren_depth++;
-            *c++ = *p++;
+            if (c < c_end) *c++ = *p++; else p++;
         } else if (*p == ')' && !in_single && !in_double && paren_depth > 0) {
             paren_depth--;
-            *c++ = *p++;
-        } else if (*p == '|' && !in_single && !in_double && paren_depth == 0) {
+            if (c < c_end) *c++ = *p++; else p++;
+        } else if (*p == '|' && !in_single && !in_double && paren_depth == 0 && !(p > cmd_slice && *(p - 1) == '>')) {
             if (*(p + 1) == '|') {
                 /* || logical OR */
-                *c++ = *p++;
-                *c++ = *p++;
+                if (c < c_end) *c++ = *p++; else p++;
+                if (c < c_end) *c++ = *p++; else p++;
             } else {
                 *c = '\0';
                 p++;
                 trim_whitespace(current_stage);
                 if (current_stage[0] != '\0') {
+                    if (stage_count >= 32) {
+                        stage_limit_hit = true;
+                        break;
+                    }
                     stages[stage_count++] = _strdup(current_stage);
-                    if (stage_count >= 32) break;
                 }
                 c = current_stage;
             }
         } else {
-            *c++ = *p++;
+            if (c < c_end) *c++ = *p++; else p++;
         }
     }
     *c = '\0';
     trim_whitespace(current_stage);
-    if (current_stage[0] != '\0') {
-        stages[stage_count++] = _strdup(current_stage);
+    if (!stage_limit_hit && current_stage[0] != '\0') {
+        if (stage_count >= 32) {
+            stage_limit_hit = true;
+        } else {
+            stages[stage_count++] = _strdup(current_stage);
+        }
+    }
+    if (stage_limit_hit) {
+        fprintf(stderr, "ntzsh: pipeline exceeds maximum of 32 stages\n");
+        for (int i = 0; i < stage_count; i++) free(stages[i]);
+        self->last_exit_code = 1;
+        return 1;
     }
 
     if (stage_count <= 1) {
@@ -1666,6 +2002,13 @@ typedef struct ZshForkHeader {
     bool opt_extended_glob;
     bool opt_ksh_arrays;
     bool opt_prompt_subst;
+    bool opt_nounset;
+    bool opt_noglob;
+    bool opt_xtrace;
+    bool opt_allexport;
+    bool opt_noclobber;
+    bool opt_sh_word_split;
+    int umask_val;
     bool prompt_twoline;
     bool keymap_vi;
     bool vi_insert_mode;
@@ -1992,6 +2335,13 @@ static bool zsh_fork_write_snapshot(HANDLE hPipe, Shell *parent, const char *com
     hdr.opt_extended_glob = parent->opt_extended_glob;
     hdr.opt_ksh_arrays = parent->opt_ksh_arrays;
     hdr.opt_prompt_subst = parent->opt_prompt_subst;
+    hdr.opt_nounset = parent->opt_nounset;
+    hdr.opt_noglob = parent->opt_noglob;
+    hdr.opt_xtrace = parent->opt_xtrace;
+    hdr.opt_allexport = parent->opt_allexport;
+    hdr.opt_noclobber = parent->opt_noclobber;
+    hdr.opt_sh_word_split = parent->opt_sh_word_split;
+    hdr.umask_val = parent->umask_val;
     hdr.prompt_twoline = parent->prompt_twoline;
     hdr.keymap_vi = parent->keymap_vi;
     hdr.vi_insert_mode = parent->vi_insert_mode;
@@ -2024,15 +2374,19 @@ static bool zsh_fork_write_snapshot(HANDLE hPipe, Shell *parent, const char *com
 
     uint32_t s_argc = (uint32_t)(parent->script_argc > 0 && parent->script_argv ? parent->script_argc : 0);
     if (!zsh_pipe_write_all(hPipe, &s_argc, sizeof(s_argc))) return false;
-    for (uint32_t i = 0; i < s_argc; i++) {
-        if (!zsh_fork_write_str(hPipe, parent->script_argv[i])) return false;
+    if (parent->script_argv) {
+        for (uint32_t i = 0; i < s_argc; i++) {
+            if (!zsh_fork_write_str(hPipe, parent->script_argv[i])) return false;
+        }
     }
 
     uint32_t alias_cnt = (uint32_t)(parent->alias_mgr ? parent->alias_mgr->count : 0);
     if (!zsh_pipe_write_all(hPipe, &alias_cnt, sizeof(alias_cnt))) return false;
-    for (uint32_t i = 0; i < alias_cnt; i++) {
-        if (!zsh_fork_write_str(hPipe, parent->alias_mgr->entries[i].name) ||
-            !zsh_fork_write_str(hPipe, parent->alias_mgr->entries[i].replacement)) return false;
+    if (parent->alias_mgr) {
+        for (uint32_t i = 0; i < alias_cnt; i++) {
+            if (!zsh_fork_write_str(hPipe, parent->alias_mgr->entries[i].name) ||
+                !zsh_fork_write_str(hPipe, parent->alias_mgr->entries[i].replacement)) return false;
+        }
     }
 
     uint32_t assoc_cnt = 0;
@@ -2135,6 +2489,13 @@ bool shell_fork_spawn(Shell *parent, const char *command, bool background, int *
     if (out_pid) *out_pid = pi.dwProcessId;
     if (background) {
         int jid = job_mgr_add(parent->job_mgr, pi.dwProcessId, pi.hProcess, pi.hThread, command);
+        if (jid < 0) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            parent->last_exit_code = 1;
+            if (out_exit_code) *out_exit_code = 1;
+            return false;
+        }
         printf("[%d] %lu\n", jid, pi.dwProcessId);
         fflush(stdout);
         parent->last_exit_code = 0;
@@ -2177,6 +2538,13 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
     shell->opt_extended_glob = hdr.opt_extended_glob;
     shell->opt_ksh_arrays = hdr.opt_ksh_arrays;
     shell->opt_prompt_subst = hdr.opt_prompt_subst;
+    shell->opt_nounset = hdr.opt_nounset;
+    shell->opt_noglob = hdr.opt_noglob;
+    shell->opt_xtrace = hdr.opt_xtrace;
+    shell->opt_allexport = hdr.opt_allexport;
+    shell->opt_noclobber = hdr.opt_noclobber;
+    shell->opt_sh_word_split = hdr.opt_sh_word_split;
+    shell->umask_val = hdr.umask_val;
     shell->prompt_twoline = hdr.prompt_twoline;
     shell->keymap_vi = hdr.keymap_vi;
     shell->vi_insert_mode = hdr.vi_insert_mode;
@@ -2232,25 +2600,25 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
 
     uint32_t s_argc = 0;
     if (!zsh_pipe_read_all(hPipe, &s_argc, sizeof(s_argc)) || s_argc > NTZSH_MAX_ARGS) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     if (s_argc > 0) {
         shell->script_argv = (char **)calloc(s_argc, sizeof(char *));
-        if (!shell->script_argv) { CloseHandle(hPipe); return 1; }
+        if (!shell->script_argv) goto fail;
         shell->script_argc = (int)s_argc;
         for (uint32_t i = 0; i < s_argc; i++) {
-            if (!zsh_fork_read_str(hPipe, &shell->script_argv[i])) { CloseHandle(hPipe); return 1; }
+            if (!zsh_fork_read_str(hPipe, &shell->script_argv[i])) goto fail;
         }
     }
 
     uint32_t alias_cnt = 0;
     if (!zsh_pipe_read_all(hPipe, &alias_cnt, sizeof(alias_cnt)) || alias_cnt > 65536u) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     for (uint32_t i = 0; i < alias_cnt; i++) {
         char *aname = NULL, *arep = NULL;
         if (!zsh_fork_read_str(hPipe, &aname) || !zsh_fork_read_str(hPipe, &arep)) {
-            free(aname); free(arep); CloseHandle(hPipe); return 1;
+            free(aname); free(arep); goto fail;
         }
         if (aname && arep && shell->alias_mgr) {
             shell->alias_mgr->vptr->set(shell->alias_mgr, aname, arep);
@@ -2261,14 +2629,14 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
 
     uint32_t assoc_cnt = 0;
     if (!zsh_pipe_read_all(hPipe, &assoc_cnt, sizeof(assoc_cnt)) || assoc_cnt > 65536u) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     for (uint32_t i = 0; i < assoc_cnt; i++) {
         char *aname = NULL, *akey = NULL, *aval = NULL;
         if (!zsh_fork_read_str(hPipe, &aname) ||
             !zsh_fork_read_str(hPipe, &akey) ||
             !zsh_fork_read_str(hPipe, &aval)) {
-            free(aname); free(akey); free(aval); CloseHandle(hPipe); return 1;
+            free(aname); free(akey); free(aval); goto fail;
         }
         if (aname) {
             shell_assoc_declare(shell, aname);
@@ -2281,7 +2649,7 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
 
     uint32_t arr_cnt = 0;
     if (!zsh_pipe_read_all(hPipe, &arr_cnt, sizeof(arr_cnt)) || arr_cnt > 65536u) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     for (uint32_t i = 0; i < arr_cnt; i++) {
         char *arr_name = NULL;
@@ -2290,14 +2658,14 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
         if (!zsh_fork_read_str(hPipe, &arr_name) ||
             !zsh_pipe_read_all(hPipe, &uniq, sizeof(uniq)) ||
             !zsh_pipe_read_all(hPipe, &icnt, sizeof(icnt)) || icnt > 65536u) {
-            free(arr_name); CloseHandle(hPipe); return 1;
+            free(arr_name); goto fail;
         }
         char **items = icnt > 0 ? (char **)calloc(icnt, sizeof(char *)) : NULL;
-        if (icnt > 0 && !items) { free(arr_name); CloseHandle(hPipe); return 1; }
+        if (icnt > 0 && !items) { free(arr_name); goto fail; }
         for (uint32_t j = 0; j < icnt; j++) {
             if (!zsh_fork_read_str(hPipe, &items[j])) {
                 for (uint32_t k = 0; k < j; k++) free(items[k]);
-                free(items); free(arr_name); CloseHandle(hPipe); return 1;
+                free(items); free(arr_name); goto fail;
             }
         }
         if (arr_name) zsh_array_set(shell, arr_name, (int)icnt, items, uniq != 0);
@@ -2308,13 +2676,13 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
 
     uint32_t fn_cnt = 0;
     if (!zsh_pipe_read_all(hPipe, &fn_cnt, sizeof(fn_cnt)) || fn_cnt > 65536u) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     for (uint32_t i = 0; i < fn_cnt; i++) {
         char *fname = NULL;
         ASTNode *fbody = NULL;
         if (!zsh_fork_read_str(hPipe, &fname) || !zsh_fork_read_ast(hPipe, &fbody)) {
-            free(fname); ast_destroy(fbody); CloseHandle(hPipe); return 1;
+            free(fname); ast_destroy(fbody); goto fail;
         }
         if (fname && fbody) {
             func_table_set(shell, fname, fbody);
@@ -2326,14 +2694,14 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
 
     uint32_t auto_cnt = 0;
     if (!zsh_pipe_read_all(hPipe, &auto_cnt, sizeof(auto_cnt)) || auto_cnt > 65536u) {
-        CloseHandle(hPipe); return 1;
+        goto fail;
     }
     for (uint32_t i = 0; i < auto_cnt; i++) {
         char *aname = NULL;
         uint8_t ks = 0;
         if (!zsh_fork_read_str(hPipe, &aname) ||
             !zsh_pipe_read_all(hPipe, &ks, sizeof(ks))) {
-            free(aname); CloseHandle(hPipe); return 1;
+            free(aname); goto fail;
         }
         if (aname) {
             AutoloadEntry *entry = (AutoloadEntry *)calloc(1, sizeof(AutoloadEntry));
@@ -2348,12 +2716,28 @@ int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg) {
     }
 
     char *command = NULL;
-    if (!zsh_fork_read_str(hPipe, &command)) { CloseHandle(hPipe); return 1; }
+    if (!zsh_fork_read_str(hPipe, &command)) goto fail;
     CloseHandle(hPipe);
 
     int status = command ? shell->vptr->execute_line(shell, command) : 0;
     free(command);
+    if (shell->script_argv) {
+        for (int i = 0; i < shell->script_argc; i++) free(shell->script_argv[i]);
+        free(shell->script_argv);
+        shell->script_argv = NULL;
+        shell->script_argc = 0;
+    }
     return status;
+
+fail:
+    CloseHandle(hPipe);
+    if (shell->script_argv) {
+        for (int i = 0; i < shell->script_argc; i++) free(shell->script_argv[i]);
+        free(shell->script_argv);
+        shell->script_argv = NULL;
+        shell->script_argc = 0;
+    }
+    return 1;
 }
 
 static bool zsh_fork_append_word(char *buf, size_t cap, const char *word) {
@@ -2569,11 +2953,13 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
 
     if (strlen(line_copy) == 0 || line_copy[0] == '#') return 0;
 
-    self->history_mgr->vptr->add(self->history_mgr, line_copy);
-
     char title_buf[MAX_PATH];
-    snprintf(title_buf, sizeof(title_buf), "ntzsh: %s", line_copy);
-    SetConsoleTitleA(title_buf);
+    if (!self->zle_hook_active && !self->zle_active) {
+        self->history_mgr->vptr->add(self->history_mgr, line_copy);
+
+        snprintf(title_buf, sizeof(title_buf), "ntzsh: %s", line_copy);
+        SetConsoleTitleA(title_buf);
+    }
 
     static const char *compound_words[] = {
         "if", "for", "while", "until", "function", NULL
@@ -2595,7 +2981,8 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
             continue;
         }
         if (scan_single || scan_double) continue;
-        if (*scan == '\n' || (scan[0] == '(' && scan[1] == ')')) {
+        if (*scan == '\n' || (scan[0] == '(' && scan[1] == ')' &&
+            (scan == line_copy || scan[-1] != '=') && strchr(scan + 2, '{') != NULL)) {
             compound = true;
             break;
         }
@@ -2629,6 +3016,7 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
     /* Split line by semicolons (outside quotes) */
     char cmd_slice[NTZSH_MAX_INPUT];
     char *out_p = cmd_slice;
+    char *out_end = cmd_slice + sizeof(cmd_slice) - 1;
     const char *p = line_copy;
     bool in_single = false;
     bool in_double = false;
@@ -2636,10 +3024,10 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
     int last_ret = 0;
     int pending_logic = 0; /* 0: unconditional, 1: &&, 2: || */
 
-    while (*p) {
+    while (*p && out_p < out_end) {
         if (*p == '\\' && *(p + 1) && !in_single) {
-            *out_p++ = *p++;
-            *out_p++ = *p++;
+            if (out_p + 2 <= out_end) { *out_p++ = *p++; *out_p++ = *p++; }
+            else break;
         } else if (*p == '\'' && !in_double) {
             in_single = !in_single;
             *out_p++ = *p++;
@@ -2683,15 +3071,19 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
             p++;
             if ((pending_logic == 0) || (pending_logic == 1 && last_ret == 0) || (pending_logic == 2 && last_ret != 0)) {
                 last_ret = shell_execute_pipeline(self, cmd_slice);
+                shell_check_pending_traps(self);
+                if (last_ret != 0) shell_fire_err_trap(self, last_ret);
             }
             out_p = cmd_slice;
             pending_logic = 0;
-            if (!self->running || (self->opt_errexit && last_ret != 0)) {
+            if (!self->running || (self->opt_errexit && !self->suppress_errexit && last_ret != 0)) {
                 flush_procsub_out(self);
     self->last_cmd_duration_ms = GetTickCount64() - t_start;
                 return last_ret;
             }
-        } else if (*p == '&' && *(p + 1) != '&' && (p == line_copy || *(p - 1) != '&') && !in_single && !in_double && paren_depth == 0) {
+        } else if (*p == '&' && *(p + 1) != '&' && *(p + 1) != '>' &&
+                   (p == line_copy || (*(p - 1) != '&' && *(p - 1) != '>' && *(p - 1) != '<')) &&
+                   !in_single && !in_double && paren_depth == 0) {
             *out_p = '\0';
             p++;
             if ((pending_logic == 0) || (pending_logic == 1 && last_ret == 0) || (pending_logic == 2 && last_ret != 0)) {
@@ -2713,6 +3105,8 @@ static int shell_execute_line_impl(Shell *self, const char *raw_line) {
     if (cmd_slice[0] != '\0') {
         if ((pending_logic == 0) || (pending_logic == 1 && last_ret == 0) || (pending_logic == 2 && last_ret != 0)) {
             last_ret = shell_execute_pipeline(self, cmd_slice);
+            shell_check_pending_traps(self);
+            if (last_ret != 0 && pending_logic == 0) shell_fire_err_trap(self, last_ret);
         }
     }
 
@@ -2774,6 +3168,10 @@ static void shell_init_impl(Shell *self) {
     path_get_config("zsh.ini", ini_path, sizeof(ini_path));
     load_ini_config(self, ini_path);
 
+    /* Apply adaptive dark/light terminal palette unless user customized colors */
+    self->prompt_light_bg = shell_detect_light_background();
+    shell_apply_adaptive_palette(self, false);
+
     /* 2. Load timestamped zsh.history */
     char hist_path[MAX_PATH];
     path_get_config("zsh.history", hist_path, sizeof(hist_path));
@@ -2786,9 +3184,11 @@ static void shell_init_impl(Shell *self) {
 static void shell_run_impl(Shell *self) {
     char input_line[NTZSH_MAX_INPUT];
     bool interactive = _isatty(_fileno(stdin)) != 0;
+    self->is_interactive = interactive;
+    if (interactive) SetConsoleCtrlHandler(ntzsh_console_ctrl_handler, TRUE);
 
     while (self->running) {
-        if (self->job_mgr) job_mgr_notify(self->job_mgr);
+        shell_check_pending_traps(self);
         if (interactive) {
             if (!readline_interactive(self, input_line, sizeof(input_line))) break;
             self->vptr->execute_line(self, input_line);
@@ -2833,6 +3233,19 @@ static void shell_destroy_impl(Shell *self) {
     }
     if (self->trap_int) free(self->trap_int);
     if (self->trap_term) free(self->trap_term);
+    if (self->trap_hup) free(self->trap_hup);
+    if (self->trap_quit) free(self->trap_quit);
+    if (self->trap_err) free(self->trap_err);
+    if (self->trap_usr1) free(self->trap_usr1);
+    if (self->trap_usr2) free(self->trap_usr2);
+    if (self->trap_alrm) free(self->trap_alrm);
+    if (self->trap_chld) free(self->trap_chld);
+    free(self->argv0);
+    if (self->script_argv_owned && self->script_argv) {
+        for (int i = 0; i < self->script_argc; i++) free(self->script_argv[i]);
+        free(self->script_argv);
+    }
+    shell_vars_destroy(self);
     zmodload_cleanup_all(self);
     if (self->reg_mgr) self->reg_mgr->vptr->destroy(self->reg_mgr);
     if (self->alias_mgr) self->alias_mgr->vptr->destroy(self->alias_mgr);
@@ -2875,13 +3288,65 @@ Shell *Shell_Create(void) {
     obj->trap_exit = NULL;
     obj->trap_int = NULL;
     obj->trap_term = NULL;
+    obj->umask_val = 0022;
     obj->compdef_count = 0;
+    setlocale(LC_ALL, "");
+    setlocale(LC_NUMERIC, "C");
     return obj;
 }
 
 /* ========================================================================= */
 /*                                11. MAIN                                   */
 /* ========================================================================= */
+
+static void shell_create_default_rc(const char *rc_path, const char *filename) {
+    FILE *fp = fopen(rc_path, "w");
+    if (!fp) return;
+    if (strcmp(filename, ".zprofile") == 0) {
+        fprintf(fp, "# ntzsh login profile (.zprofile)\n");
+        fprintf(fp, "# Executed on login / interactive startup before .zshrc.\n");
+        fprintf(fp, "# Use this file for environment variables and PATH setup.\n\n");
+        fprintf(fp, "# Example:\n");
+        fprintf(fp, "# export EDITOR=notepad\n");
+        fprintf(fp, "# export PATH=\"$HOME/bin:$PATH\"\n");
+    } else if (strcmp(filename, ".zshrc") == 0) {
+        fprintf(fp, "# ntzsh interactive configuration (.zshrc)\n");
+        fprintf(fp, "# Executed for interactive shells after zsh.ini and .zprofile.\n");
+        fprintf(fp, "# Use this file for functions, shell options, keybindings, and prompt tweaks.\n\n");
+        fprintf(fp, "# Examples:\n");
+        fprintf(fp, "# setopt autocd\n");
+        fprintf(fp, "# alias ll='ls -la'\n");
+        fprintf(fp, "# bindkey -e\n");
+    }
+    fclose(fp);
+}
+
+static void shell_source_startup_rc(Shell *self, const char *filename, bool create_if_missing) {
+    char rc_path[MAX_PATH] = {0};
+    char zdotdir[MAX_PATH] = {0};
+    DWORD zn = GetEnvironmentVariableA("ZDOTDIR", zdotdir, sizeof(zdotdir));
+    if (zn > 0 && zn < sizeof(zdotdir)) {
+        char zdotdir_win[MAX_PATH];
+        path_to_win32(zdotdir, zdotdir_win, sizeof(zdotdir_win));
+        size_t len = strlen(zdotdir_win);
+        if (len > 0 && (zdotdir_win[len - 1] == '\\' || zdotdir_win[len - 1] == '/')) {
+            zdotdir_win[len - 1] = '\0';
+        }
+        snprintf(rc_path, sizeof(rc_path), "%s\\%s", zdotdir_win, filename);
+    } else {
+        path_get_config(filename, rc_path, sizeof(rc_path));
+    }
+
+    DWORD attr = GetFileAttributesA(rc_path);
+    if (attr == INVALID_FILE_ATTRIBUTES && create_if_missing) {
+        shell_create_default_rc(rc_path, filename);
+        attr = GetFileAttributesA(rc_path);
+    }
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        char *src_args[3] = { "source", rc_path, NULL };
+        builtin_source(self, 2, src_args);
+    }
+}
 
 int main(int argc, char **argv) {
     /* Internal: child shell spawned by shell_fork_spawn with serialized Shell state. */
@@ -2896,6 +3361,11 @@ int main(int argc, char **argv) {
         return fork_status;
     }
 
+    /* Internal: elevated worker spawned by doas for inline UAC execution. */
+    if (argc >= 3 && strcmp(argv[1], "--doas-worker") == 0) {
+        return doas_run_worker(argv[2]);
+    }
+
     /* Check for --version and --help */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
@@ -2907,6 +3377,9 @@ int main(int argc, char **argv) {
                    "Native Z-Shell for Windows (x86_64).\n\n"
                    "Options:\n"
                    "  -c string       Execute specified command string and exit\n"
+                   "  -l, --login     Run as a login shell (sources .zprofile, .zlogin, .zlogout)\n"
+                   "  -i, --interactive Run as an interactive shell (sources .zshrc)\n"
+                   "  -f, --no-rcs    Do not source .zprofile, .zshrc, .zlogin, or .zlogout\n"
                    "  --self-test     Run internal regression self-test suite\n"
                    "  --posix, --psox Enable strict POSIX compatibility mode\n"
                    "  --terminal, --wt Relaunch inside Windows Terminal (wt.exe)\n"
@@ -2929,10 +3402,6 @@ int main(int argc, char **argv) {
         setvbuf(stdout, NULL, _IONBF, 0);
     }
 
-    /* Enable Bracketed Paste Mode and default cursor */
-    printf("\x1b[?2004h");
-    fflush(stdout);
-
     Shell *shell = Shell_Create();
     if (!shell) {
         fprintf(stderr, "ntzsh: fatal error initializing shell\n");
@@ -2943,34 +3412,102 @@ int main(int argc, char **argv) {
     /* Process CLI switches */
     int script_idx = 0;
     const char *command_str = NULL;
+    bool opt_login = false;
+    bool opt_no_rcs = false;
+    bool opt_interactive = false;
+    bool do_self_test = false;
+    bool do_wt = false;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0 || strcmp(argv[i], "--selftest") == 0) {
-            int ret = run_self_tests(shell);
-            shell->vptr->destroy(shell);
-            return ret;
+            do_self_test = true;
         } else if (strcmp(argv[i], "--wt") == 0 || strcmp(argv[i], "--terminal") == 0) {
-            /* Re-launch within Windows Terminal */
-            char self_exe[MAX_PATH];
-            if (GetModuleFileNameA(NULL, self_exe, sizeof(self_exe)) == 0) {
-                strcpy(self_exe, "zsh.exe");
-            }
-            char current_dir[MAX_PATH];
-            GetCurrentDirectoryA(sizeof(current_dir), current_dir);
-            char wt_args[MAX_PATH * 2 + 32];
-            snprintf(wt_args, sizeof(wt_args), "-d \"%s\" \"%s\"", current_dir, self_exe);
-            HINSTANCE hInst = ShellExecuteA(NULL, "open", "wt.exe", wt_args, NULL, SW_SHOWNORMAL);
-            if ((INT_PTR)hInst > 32) {
-                return 0;
-            } else {
-                fprintf(stderr, "ntzsh: cannot launch Windows Terminal (wt.exe not found)\n");
-            }
+            do_wt = true;
         } else if (strcmp(argv[i], "--posix") == 0 || strcmp(argv[i], "--psox") == 0) {
             shell->opt_posix = true;
+        } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--login") == 0) {
+            opt_login = true;
+        } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--no-rcs") == 0) {
+            opt_no_rcs = true;
+        } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--interactive") == 0) {
+            opt_interactive = true;
         } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             command_str = argv[++i];
+        } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
+            /* Support combined short flags such as -li, -lf, -fi */
+            bool valid_combo = true;
+            for (const char *p = argv[i] + 1; *p; p++) {
+                if (*p != 'l' && *p != 'f' && *p != 'i') {
+                    valid_combo = false;
+                    break;
+                }
+            }
+            if (valid_combo) {
+                for (const char *p = argv[i] + 1; *p; p++) {
+                    if (*p == 'l') opt_login = true;
+                    else if (*p == 'f') opt_no_rcs = true;
+                    else if (*p == 'i') opt_interactive = true;
+                }
+            }
         } else if (argv[i][0] != '-') {
             script_idx = i;
             break;
+        }
+    }
+
+    if (do_self_test) {
+        int ret = run_self_tests(shell);
+        shell->vptr->destroy(shell);
+        return ret;
+    }
+
+    if (do_wt) {
+        /* Re-launch within Windows Terminal */
+        char self_exe[MAX_PATH];
+        if (GetModuleFileNameA(NULL, self_exe, sizeof(self_exe)) == 0) {
+            strcpy(self_exe, "zsh.exe");
+        }
+        char current_dir[MAX_PATH] = {0};
+        DWORD cdn = GetCurrentDirectoryA(sizeof(current_dir), current_dir);
+        if (cdn == 0 || cdn >= sizeof(current_dir)) {
+            strcpy(current_dir, ".");
+        }
+        char wt_args[MAX_PATH * 2 + 32];
+        snprintf(wt_args, sizeof(wt_args), "-d \"%s\" \"%s\"", current_dir, self_exe);
+        HINSTANCE hInst = ShellExecuteA(NULL, "open", "wt.exe", wt_args, NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)hInst > 32) {
+            shell->vptr->destroy(shell);
+            return 0;
+        } else {
+            fprintf(stderr, "ntzsh: cannot launch Windows Terminal (wt.exe not found)\n");
+        }
+    }
+
+    /* Source startup files (.zprofile / .zshrc / .zlogin) from %USERPROFILE% (or $ZDOTDIR) */
+    bool tty_in = (_isatty(_fileno(stdin)) != 0);
+    bool interactive_launch = (!command_str && script_idx == 0 && tty_in);
+    bool is_interactive = opt_interactive || interactive_launch;
+    bool is_login = opt_login || interactive_launch;
+    if (!opt_no_rcs) {
+        if (shell->opt_posix && is_interactive) {
+            char env_raw[MAX_PATH] = {0};
+            bool env_set = false;
+            const char *ev = shell_var_get_scalar(shell, "ENV", env_raw, sizeof(env_raw), &env_set);
+            if (env_set && ev && *ev) {
+                char env_exp[MAX_PATH] = {0};
+                shell_expand_variables(shell, ev, env_exp, sizeof(env_exp));
+                char *src_argv[2] = { ".", env_exp };
+                builtin_source(shell, 2, src_argv);
+            }
+        }
+        if (is_login) {
+            shell_source_startup_rc(shell, ".zprofile", interactive_launch);
+        }
+        if (is_interactive) {
+            shell_source_startup_rc(shell, ".zshrc", interactive_launch);
+        }
+        if (is_login) {
+            shell_source_startup_rc(shell, ".zlogin", false);
         }
     }
 
@@ -2994,13 +3531,30 @@ int main(int argc, char **argv) {
             final_exit_code = builtin_source(shell, s_argc, src_args);
         }
     } else {
-        printf(" \x1b[90mType 'help' for built-ins or 'help registry' for registry commands.\x1b[0m\n\n");
+        if (is_interactive && _isatty(_fileno(stdout))) {
+            /* Enable Bracketed Paste Mode only for interactive TTY sessions */
+            printf("\x1b[?2004h");
+            fflush(stdout);
+        }
         shell->vptr->run(shell);
         final_exit_code = shell->exit_code;
     }
 
+    if (!opt_no_rcs && is_login) {
+        int saved_exit_code = final_exit_code;
+        shell->running = true;
+        shell_source_startup_rc(shell, ".zlogout", false);
+        if (!shell->running) {
+            final_exit_code = shell->exit_code;
+        } else {
+            final_exit_code = saved_exit_code;
+        }
+    }
+
     shell->vptr->destroy(shell);
-    printf("\x1b[?2004l\x1b[0 q"); /* Disable bracketed paste & reset cursor */
-    fflush(stdout);
+    if (!command_str && script_idx == 0 && is_interactive && _isatty(_fileno(stdout))) {
+        printf("\x1b[?2004l\x1b[0 q"); /* Disable bracketed paste & reset cursor */
+        fflush(stdout);
+    }
     return final_exit_code;
 }

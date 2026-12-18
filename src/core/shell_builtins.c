@@ -2,6 +2,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "shell_builtins.h"
+#include "prompt.h"
 #include "zsh_omz.h"
 #include "shell.h"
 #include "shell_utils.h"
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <locale.h>
 
 #define trim_whitespace shell_trim_whitespace
 #define option_matches shell_option_matches
@@ -125,6 +127,9 @@ int builtin_pushd(Shell *self, int argc, char **argv) {
         builtin_dirs(self, 1, argv);
         return 0;
     } else {
+        if (mapped_drive[0] != '\0') {
+            DefineDosDeviceA(DDD_REMOVE_DEFINITION, mapped_drive, NULL);
+        }
         fprintf(stderr, "pushd: %s: No such directory\n", target);
         return 1;
     }
@@ -437,7 +442,8 @@ int builtin_read(Shell *self, int argc, char **argv) {
     }
 
     if (timeout_sec > 0) {
-        DWORD wait_res = WaitForSingleObject(hStdin, timeout_sec * 1000);
+        DWORD wait_ms = (timeout_sec > 2147483) ? 2147483000UL : (DWORD)timeout_sec * 1000UL;
+        DWORD wait_res = WaitForSingleObject(hStdin, wait_ms);
         if (wait_res != WAIT_OBJECT_0) {
             if (is_console) SetConsoleMode(hStdin, orig_mode);
             return 1;
@@ -485,9 +491,24 @@ int builtin_read(Shell *self, int argc, char **argv) {
     if (is_console) SetConsoleMode(hStdin, orig_mode);
 
     int var_count = argc - idx;
+    char ifs_buf[64] = " \t\n";
+    DWORD ifs_len = GetEnvironmentVariableA("IFS", ifs_buf, sizeof(ifs_buf));
+    if (ifs_len == 0 || ifs_len >= sizeof(ifs_buf)) {
+        strcpy(ifs_buf, " \t\n");
+    }
+
     if (array_var) {
-        local_var_set(self, array_var, line_buf);
-        SetEnvironmentVariableA(array_var, line_buf);
+        char *arr_items[NTZSH_MAX_ARGS];
+        int arr_cnt = 0;
+        char *ap = line_buf;
+        while (*ap && arr_cnt < NTZSH_MAX_ARGS - 1) {
+            while (*ap && strchr(ifs_buf, *ap) != NULL) ap++;
+            if (!*ap) break;
+            arr_items[arr_cnt++] = ap;
+            while (*ap && strchr(ifs_buf, *ap) == NULL) ap++;
+            if (*ap) *ap++ = '\0';
+        }
+        zsh_array_set(self, array_var, arr_cnt, arr_items, false);
         return 0;
     }
 
@@ -495,12 +516,6 @@ int builtin_read(Shell *self, int argc, char **argv) {
         local_var_set(self, "REPLY", line_buf);
         SetEnvironmentVariableA("REPLY", line_buf);
         return 0;
-    }
-
-    char ifs_buf[64] = " \t\n";
-    DWORD ifs_len = GetEnvironmentVariableA("IFS", ifs_buf, sizeof(ifs_buf));
-    if (ifs_len == 0 || ifs_len >= sizeof(ifs_buf)) {
-        strcpy(ifs_buf, " \t\n");
     }
 
     char *p = line_buf;
@@ -556,8 +571,9 @@ int builtin_getopts(Shell *self, int argc, char **argv) {
         target_argv = self->script_argv;
     }
 
-    char optind_env[32];
-    if (GetEnvironmentVariableA("OPTIND", optind_env, sizeof(optind_env)) > 0) {
+    char optind_env[32] = {0};
+    DWORD olen = GetEnvironmentVariableA("OPTIND", optind_env, sizeof(optind_env));
+    if (olen > 0 && olen < sizeof(optind_env)) {
         int env_idx = atoi(optind_env);
         if (env_idx > 0 && env_idx != self->optind) {
             self->optind = env_idx;
@@ -590,12 +606,13 @@ int builtin_getopts(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    char c = cur_arg[self->optpos];
-    if (c == '\0') {
+    size_t cur_len = strlen(cur_arg);
+    if ((size_t)self->optpos >= cur_len) {
         self->optind++;
         self->optpos = 1;
         return builtin_getopts(self, argc, argv);
     }
+    char c = cur_arg[self->optpos];
 
     const char *match = strchr(actual_opts, c);
     if (!match) {
@@ -710,15 +727,7 @@ int builtin_print(Shell *self, int argc, char **argv) {
         char formatted[NTZSH_MAX_INPUT];
         const char *src = argv[k];
         if (prompt_exp && self) {
-            char saved_fmt[256];
-            strncpy(saved_fmt, self->prompt_format, sizeof(saved_fmt) - 1);
-            saved_fmt[sizeof(saved_fmt) - 1] = '\0';
-            strncpy(self->prompt_format, src, sizeof(self->prompt_format) - 1);
-            self->prompt_format[sizeof(self->prompt_format) - 1] = '\0';
-            shell_format_prompt(self, formatted, sizeof(formatted));
-            strncpy(self->prompt_format, saved_fmt, sizeof(self->prompt_format) - 1);
-            size_t flen = strlen(formatted);
-            if (flen > 0 && formatted[flen - 1] == ' ') formatted[flen - 1] = '\0';
+            shell_format_prompt_str(self, src, formatted, sizeof(formatted));
             src = formatted;
         }
         if (raw_mode) {
@@ -858,7 +867,6 @@ int builtin_cat(Shell *self, int argc, char **argv) {
 }
 
 int builtin_export(Shell *self, int argc, char **argv) {
-    (void)self;
     bool unexport = false;
     int arg_idx = 1;
 
@@ -883,34 +891,44 @@ int builtin_export(Shell *self, int argc, char **argv) {
         return 0;
     }
 
+    int ret = 0;
     for (int i = arg_idx; i < argc; i++) {
         char *arg = argv[i];
         if (unexport) {
             char *eq = strchr(arg, '=');
             if (eq) *eq = '\0';
-            SetEnvironmentVariableA(arg, NULL);
+            char cur[NTZSH_MAX_INPUT];
+            bool is_set = false;
+            const char *val = shell_var_get_scalar(self, arg, cur, sizeof(cur), &is_set);
+            if (is_set && val) {
+                char *saved = _strdup(val);
+                SetEnvironmentVariableA(arg, NULL);
+                if (saved) {
+                    shell_var_set_scalar(self, arg, saved, false);
+                    free(saved);
+                }
+            } else {
+                SetEnvironmentVariableA(arg, NULL);
+            }
+            if (eq) *eq = '=';
         } else {
             char *eq = strchr(arg, '=');
             if (eq) {
                 *eq = '\0';
-                SetEnvironmentVariableA(arg, eq + 1);
+                if (!shell_var_set_scalar(self, arg, eq + 1, true)) ret = 1;
                 *eq = '=';
-            } else if (i + 1 < argc && strchr(argv[i + 1], '=') == NULL) {
-                SetEnvironmentVariableA(arg, argv[i + 1]);
-                i++;
             } else {
-                char check_buf[4];
-                if (GetEnvironmentVariableA(arg, check_buf, sizeof(check_buf)) == 0) {
-                    SetEnvironmentVariableA(arg, "");
-                }
+                char cur[NTZSH_MAX_INPUT];
+                bool is_set = false;
+                const char *val = shell_var_get_scalar(self, arg, cur, sizeof(cur), &is_set);
+                if (!shell_var_set_scalar(self, arg, is_set && val ? val : "", true)) ret = 1;
             }
         }
     }
-    return 0;
+    return ret;
 }
 
 int builtin_unset(Shell *self, int argc, char **argv) {
-    (void)self;
     int arg_idx = 1;
     bool is_func = false;
 
@@ -925,10 +943,28 @@ int builtin_unset(Shell *self, int argc, char **argv) {
         arg_idx++;
     }
 
-    if (!is_func) {
-        for (int i = arg_idx; i < argc; i++) SetEnvironmentVariableA(argv[i], NULL);
+    int ret = 0;
+    if (is_func && self) {
+        for (int i = arg_idx; i < argc; i++) {
+            UserFunc **pp = &self->func_table;
+            while (*pp) {
+                if (strcmp((*pp)->name, argv[i]) == 0) {
+                    UserFunc *dead = *pp;
+                    *pp = dead->next;
+                    free(dead->name);
+                    ast_destroy(dead->body);
+                    free(dead);
+                    break;
+                }
+                pp = &(*pp)->next;
+            }
+        }
+    } else if (!is_func) {
+        for (int i = arg_idx; i < argc; i++) {
+            if (!shell_var_unset_scalar(self, argv[i])) ret = 1;
+        }
     }
-    return 0;
+    return ret;
 }
 
 int builtin_alias(Shell *self, int argc, char **argv) {
@@ -1142,14 +1178,17 @@ int builtin_source(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
     long fsize = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    if (fsize < 0 || fsize > 64 * 1024 * 1024L || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 1;
+    }
 
-    char *script_text = (char *)malloc(fsize + 1);
+    char *script_text = (char *)malloc((size_t)fsize + 1);
     if (!script_text) { fclose(fp); return 1; }
-    fread(script_text, 1, fsize, fp);
-    script_text[fsize] = '\0';
+    size_t nread = fread(script_text, 1, (size_t)fsize, fp);
+    script_text[nread] = '\0';
     fclose(fp);
 
     int prev_argc = self->script_argc;
@@ -1211,10 +1250,25 @@ int builtin_setopt(Shell *self, int argc, char **argv) {
         else if (option_matches(arg, "posix") || option_matches(arg, "psox")) self->opt_posix = !turn_off;
         else if (option_matches(arg, "errexit") || strcmp(arg, "e") == 0) self->opt_errexit = !turn_off;
         else if (option_matches(arg, "pipefail")) self->opt_pipefail = !turn_off;
+        else if (option_matches(arg, "nounset") || strcmp(arg, "u") == 0) self->opt_nounset = !turn_off;
+        else if (option_matches(arg, "noglob") || strcmp(arg, "f") == 0) self->opt_noglob = !turn_off;
+        else if (option_matches(arg, "xtrace") || strcmp(arg, "x") == 0) self->opt_xtrace = !turn_off;
+        else if (option_matches(arg, "allexport") || strcmp(arg, "a") == 0) self->opt_allexport = !turn_off;
+        else if (option_matches(arg, "noclobber") || strcmp(arg, "C") == 0) self->opt_noclobber = !turn_off;
+        else if (option_matches(arg, "sh_word_split") || option_matches(arg, "shwordsplit")) self->opt_sh_word_split = !turn_off;
         else if (option_matches(arg, "extended_glob") || option_matches(arg, "extendedglob")) self->opt_extended_glob = !turn_off;
         else if (option_matches(arg, "ksh_arrays") || option_matches(arg, "ksharrays")) self->opt_ksh_arrays = !turn_off;
         else if (option_matches(arg, "prompt_subst") || option_matches(arg, "promptsubst")) self->opt_prompt_subst = !turn_off;
-        else if (option_matches(arg, "interactive")) { /* Always interactive */ }
+        else if (option_matches(arg, "interactive") ||
+                 option_matches(arg, "glob_dots") || option_matches(arg, "globdots") ||
+                 option_matches(arg, "null_glob") || option_matches(arg, "nullglob") ||
+                 option_matches(arg, "nomatch") || option_matches(arg, "no_nomatch") ||
+                 option_matches(arg, "interactive_comments") || option_matches(arg, "interactivecomments") ||
+                 option_matches(arg, "auto_menu") || option_matches(arg, "automenu") ||
+                 option_matches(arg, "complete_in_word") || option_matches(arg, "always_to_end") ||
+                 option_matches(arg, "append_history") || option_matches(arg, "share_history") ||
+                 option_matches(arg, "hist_ignore_dups") || option_matches(arg, "hist_ignore_space") ||
+                 option_matches(arg, "prompt_cr") || option_matches(arg, "prompt_sp")) { /* Accepted OMZ/Zsh compat */ }
         else {
             printf("\x1b[33mntzsh: unrecognized option: %s\x1b[0m\n", argv[i]);
             ret = 1;
@@ -1255,6 +1309,12 @@ int builtin_unsetopt(Shell *self, int argc, char **argv) {
         else if (option_matches(arg, "posix") || option_matches(arg, "psox")) self->opt_posix = false;
         else if (option_matches(arg, "errexit") || strcmp(arg, "e") == 0) self->opt_errexit = false;
         else if (option_matches(arg, "pipefail")) self->opt_pipefail = false;
+        else if (option_matches(arg, "nounset") || strcmp(arg, "u") == 0) self->opt_nounset = false;
+        else if (option_matches(arg, "noglob") || strcmp(arg, "f") == 0) self->opt_noglob = false;
+        else if (option_matches(arg, "xtrace") || strcmp(arg, "x") == 0) self->opt_xtrace = false;
+        else if (option_matches(arg, "allexport") || strcmp(arg, "a") == 0) self->opt_allexport = false;
+        else if (option_matches(arg, "noclobber") || strcmp(arg, "C") == 0) self->opt_noclobber = false;
+        else if (option_matches(arg, "sh_word_split") || option_matches(arg, "shwordsplit")) self->opt_sh_word_split = false;
         else if (option_matches(arg, "extended_glob") || option_matches(arg, "extendedglob")) self->opt_extended_glob = false;
         else if (option_matches(arg, "ksh_arrays") || option_matches(arg, "ksharrays")) self->opt_ksh_arrays = false;
         else if (option_matches(arg, "prompt_subst") || option_matches(arg, "promptsubst")) self->opt_prompt_subst = false;
@@ -1324,11 +1384,11 @@ int builtin_psox(Shell *self, int argc, char **argv) {
 
 int builtin_wt(Shell *self, int argc, char **argv) {
     (void)self;
-    char wt_sess[64];
+    char wt_sess[64] = {0};
     DWORD has_wt = GetEnvironmentVariableA("WT_SESSION", wt_sess, sizeof(wt_sess));
 
     if (argc >= 2 && (strcmp(argv[1], "-s") == 0 || strcmp(argv[1], "--status") == 0)) {
-        if (has_wt > 0) printf("Windows Terminal: ACTIVE (WT_SESSION=%s)\n", wt_sess);
+        if (has_wt > 0 && has_wt < sizeof(wt_sess)) printf("Windows Terminal: ACTIVE (WT_SESSION=%s)\n", wt_sess);
         else printf("Windows Terminal: NOT DETECTED (Running in classic conhost or mintty)\n");
         return 0;
     }
@@ -1339,12 +1399,18 @@ int builtin_wt(Shell *self, int argc, char **argv) {
         strcpy(self_exe, "zsh.exe");
     }
 
-    char profile_param[MAX_PATH + 64];
+    char profile_param[MAX_PATH * 2 + 128];
     if (argc >= 2 && argv[1][0] != '-') {
-        /* Profile name or command specified */
+        if (strchr(argv[1], '"') || strchr(self->cwd, '"')) {
+            fprintf(stderr, "wt: invalid quote in profile or directory\n");
+            return 1;
+        }
         snprintf(profile_param, sizeof(profile_param), "-p \"%s\" -d \"%s\"", argv[1], self->cwd);
     } else {
-        /* Launch ntzsh profile or default in cwd */
+        if (strchr(self->cwd, '"')) {
+            fprintf(stderr, "wt: invalid quote in directory\n");
+            return 1;
+        }
         snprintf(profile_param, sizeof(profile_param), "-d \"%s\" \"%s\"", self->cwd, self_exe);
     }
 
@@ -1471,6 +1537,13 @@ int builtin_trap(Shell *self, int argc, char **argv) {
         if (self->trap_exit) printf("trap -- '%s' EXIT\n", self->trap_exit);
         if (self->trap_int)  printf("trap -- '%s' INT\n", self->trap_int);
         if (self->trap_term) printf("trap -- '%s' TERM\n", self->trap_term);
+        if (self->trap_hup)  printf("trap -- '%s' HUP\n", self->trap_hup);
+        if (self->trap_quit) printf("trap -- '%s' QUIT\n", self->trap_quit);
+        if (self->trap_err)  printf("trap -- '%s' ERR\n", self->trap_err);
+        if (self->trap_usr1) printf("trap -- '%s' USR1\n", self->trap_usr1);
+        if (self->trap_usr2) printf("trap -- '%s' USR2\n", self->trap_usr2);
+        if (self->trap_alrm) printf("trap -- '%s' ALRM\n", self->trap_alrm);
+        if (self->trap_chld) printf("trap -- '%s' CHLD\n", self->trap_chld);
         fflush(stdout);
         return 0;
     }
@@ -1489,7 +1562,618 @@ int builtin_trap(Shell *self, int argc, char **argv) {
         } else if (_stricmp(sig, "TERM") == 0 || _stricmp(sig, "SIGTERM") == 0 || strcmp(sig, "15") == 0) {
             free(self->trap_term);
             self->trap_term = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "HUP") == 0 || _stricmp(sig, "SIGHUP") == 0 || strcmp(sig, "1") == 0) {
+            free(self->trap_hup);
+            self->trap_hup = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "QUIT") == 0 || _stricmp(sig, "SIGQUIT") == 0 || strcmp(sig, "3") == 0) {
+            free(self->trap_quit);
+            self->trap_quit = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "ERR") == 0) {
+            free(self->trap_err);
+            self->trap_err = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "USR1") == 0 || _stricmp(sig, "SIGUSR1") == 0 || strcmp(sig, "10") == 0) {
+            free(self->trap_usr1);
+            self->trap_usr1 = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "USR2") == 0 || _stricmp(sig, "SIGUSR2") == 0 || strcmp(sig, "12") == 0) {
+            free(self->trap_usr2);
+            self->trap_usr2 = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "ALRM") == 0 || _stricmp(sig, "SIGALRM") == 0 || strcmp(sig, "14") == 0) {
+            free(self->trap_alrm);
+            self->trap_alrm = is_reset ? NULL : _strdup(action);
+        } else if (_stricmp(sig, "CHLD") == 0 || _stricmp(sig, "SIGCHLD") == 0 || strcmp(sig, "20") == 0) {
+            free(self->trap_chld);
+            self->trap_chld = is_reset ? NULL : _strdup(action);
         }
+    }
+    return 0;
+}
+
+
+/* ========================================================================= */
+/*                  POSIX VARIABLE & BUILTIN EXTENSIONS                      */
+/* ========================================================================= */
+
+static ShellVar *shell_var_find(Shell *self, const char *name) {
+    if (!self || !name) return NULL;
+    for (ShellVar *v = self->shell_vars; v; v = v->next) {
+        if (strcmp(v->name, name) == 0) return v;
+    }
+    return NULL;
+}
+
+bool shell_var_is_readonly(Shell *self, const char *name) {
+    ShellVar *v = shell_var_find(self, name);
+    return v ? v->readonly : false;
+}
+
+bool shell_var_set_readonly(Shell *self, const char *name, const char *val) {
+    if (!self || !name || !*name) return false;
+    ShellVar *v = shell_var_find(self, name);
+    if (v) {
+        if (v->readonly && val != NULL) {
+            fprintf(stderr, "ntzsh: %s: readonly variable\n", name);
+            return false;
+        }
+        v->readonly = true;
+        if (val != NULL) {
+            free(v->val);
+            v->val = _strdup(val);
+            if (v->exported || self->opt_allexport) {
+                v->exported = true;
+                SetEnvironmentVariableA(name, val);
+            }
+        }
+        return true;
+    }
+    char cur_buf[NTZSH_MAX_INPUT];
+    const char *init_val = val;
+    bool already_env = false;
+    if (!init_val) {
+        DWORD len = GetEnvironmentVariableA(name, cur_buf, sizeof(cur_buf));
+        if (len > 0 && len < sizeof(cur_buf)) {
+            init_val = cur_buf;
+            already_env = true;
+        } else if (GetLastError() == ERROR_SUCCESS) {
+            init_val = "";
+            already_env = true;
+        }
+    }
+    v = (ShellVar *)calloc(1, sizeof(ShellVar));
+    if (!v) return false;
+    v->name = _strdup(name);
+    v->val = init_val ? _strdup(init_val) : NULL;
+    v->readonly = true;
+    v->exported = already_env || self->opt_allexport;
+    v->next = self->shell_vars;
+    self->shell_vars = v;
+    if (v->exported && init_val) SetEnvironmentVariableA(name, init_val);
+    return true;
+}
+
+bool shell_var_set_scalar(Shell *self, const char *name, const char *val, bool force_export) {
+    if (!self || !name || !*name) return false;
+    ShellVar *v = shell_var_find(self, name);
+    if (v && v->readonly) {
+        fprintf(stderr, "ntzsh: %s: readonly variable\n", name);
+        return false;
+    }
+    const char *sval = val ? val : "";
+    /* If already in Win32 env, keep it exported per POSIX */
+    char probe[4];
+    bool in_env = (GetEnvironmentVariableA(name, probe, sizeof(probe)) > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND);
+    bool should_export = force_export || self->opt_allexport || (v && v->exported) || in_env;
+
+    if (!v) {
+        v = (ShellVar *)calloc(1, sizeof(ShellVar));
+        if (!v) return false;
+        v->name = _strdup(name);
+        v->next = self->shell_vars;
+        self->shell_vars = v;
+    } else {
+        free(v->val);
+    }
+    v->val = _strdup(sval);
+    v->exported = should_export;
+    if (should_export) {
+        SetEnvironmentVariableA(name, sval);
+    }
+    if (strcmp(name, "LC_ALL") == 0 || strcmp(name, "LANG") == 0 ||
+        strcmp(name, "LC_CTYPE") == 0 || strcmp(name, "LC_COLLATE") == 0 ||
+        strcmp(name, "LC_NUMERIC") == 0) {
+        const char *loc = (strcmp(sval, "C") == 0 || strcmp(sval, "POSIX") == 0) ? "C" : sval;
+        if (strcmp(name, "LC_NUMERIC") == 0) {
+            setlocale(LC_NUMERIC, loc);
+        } else {
+            int cat = (strcmp(name, "LC_CTYPE") == 0) ? LC_CTYPE :
+                      (strcmp(name, "LC_COLLATE") == 0) ? LC_COLLATE : LC_ALL;
+            setlocale(cat, loc);
+            if (cat == LC_ALL) {
+                char num_buf[64] = {0};
+                if (GetEnvironmentVariableA("LC_NUMERIC", num_buf, sizeof(num_buf)) == 0) {
+                    setlocale(LC_NUMERIC, "C");
+                }
+            }
+        }
+    }
+    return true;
+}
+
+const char *shell_var_get_scalar(Shell *self, const char *name, char *buf, size_t buf_sz, bool *out_is_set) {
+    if (out_is_set) *out_is_set = false;
+    if (!name || !*name) return NULL;
+    if (self) {
+        const char *lval = local_var_get(self, name);
+        if (lval) {
+            if (out_is_set) *out_is_set = true;
+            return lval;
+        }
+        ShellVar *v = shell_var_find(self, name);
+        if (v && !v->exported && v->val) {
+            if (out_is_set) *out_is_set = true;
+            return v->val;
+        }
+    }
+    if (buf && buf_sz > 0) {
+        DWORD len = GetEnvironmentVariableA(name, buf, (DWORD)buf_sz);
+        if (len > 0 && len < buf_sz) {
+            if (out_is_set) *out_is_set = true;
+            return buf;
+        }
+        if (len == 0 && GetLastError() == ERROR_SUCCESS) {
+            buf[0] = '\0';
+            if (out_is_set) *out_is_set = true;
+            return buf;
+        }
+    }
+    if (self) {
+        ShellVar *v = shell_var_find(self, name);
+        if (v && v->val) {
+            if (out_is_set) *out_is_set = true;
+            return v->val;
+        }
+    }
+    return NULL;
+}
+
+bool shell_var_unset_scalar(Shell *self, const char *name) {
+    if (!name || !*name) return false;
+    if (self) {
+        ShellVar *v = shell_var_find(self, name);
+        if (v && v->readonly) {
+            fprintf(stderr, "ntzsh: %s: readonly variable\n", name);
+            return false;
+        }
+        ShellVar **pp = &self->shell_vars;
+        while (*pp) {
+            if (strcmp((*pp)->name, name) == 0) {
+                ShellVar *dead = *pp;
+                *pp = dead->next;
+                free(dead->name);
+                free(dead->val);
+                free(dead);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    SetEnvironmentVariableA(name, NULL);
+    return true;
+}
+
+void shell_vars_destroy(Shell *self) {
+    if (!self) return;
+    ShellVar *v = self->shell_vars;
+    while (v) {
+        ShellVar *next = v->next;
+        free(v->name);
+        free(v->val);
+        free(v);
+        v = next;
+    }
+    self->shell_vars = NULL;
+}
+
+ShellVar *shell_vars_snapshot(Shell *self) {
+    if (!self) return NULL;
+    ShellVar *head = NULL, **tail = &head;
+    for (ShellVar *v = self->shell_vars; v; v = v->next) {
+        ShellVar *c = (ShellVar *)calloc(1, sizeof(ShellVar));
+        if (!c) break;
+        c->name = v->name ? _strdup(v->name) : NULL;
+        c->val = v->val ? _strdup(v->val) : NULL;
+        c->readonly = v->readonly;
+        c->exported = v->exported;
+        *tail = c;
+        tail = &c->next;
+    }
+    return head;
+}
+
+void shell_vars_restore(Shell *self, ShellVar *snap) {
+    if (!self) return;
+    shell_vars_destroy(self);
+    self->shell_vars = snap;
+}
+
+void shell_vars_print_posix(Shell *self, bool readonly_only) {
+    if (self) {
+        for (ShellVar *v = self->shell_vars; v; v = v->next) {
+            if (readonly_only && !v->readonly) continue;
+            if (!v->val) continue;
+            if (readonly_only) printf("readonly %s='%s'\n", v->name, v->val);
+            else printf("%s='%s'\n", v->name, v->val);
+        }
+    }
+    if (!readonly_only) {
+        char *env = GetEnvironmentStringsA();
+        if (env) {
+            for (char *p = env; *p; p += strlen(p) + 1) {
+                if (*p == '=') continue;
+                char *eq = strchr(p, '=');
+                if (!eq) continue;
+                *eq = '\0';
+                if (!shell_var_find(self, p)) {
+                    printf("%s='%s'\n", p, eq + 1);
+                }
+                *eq = '=';
+            }
+            FreeEnvironmentStringsA(env);
+        }
+    }
+}
+
+int builtin_shift(Shell *self, int argc, char **argv) {
+    if (!self) return 1;
+    int n = 1;
+    if (argc > 1) {
+        char *endp = NULL;
+        long v = strtol(argv[1], &endp, 10);
+        if (!argv[1][0] || (endp && *endp != '\0') || v < 0) {
+            fprintf(stderr, "ntzsh: shift: %s: numeric argument required\n", argv[1]);
+            return 1;
+        }
+        n = (int)v;
+    }
+    if (self->call_stack) {
+        CallFrame *cf = self->call_stack;
+        if (n > cf->argc) {
+            fprintf(stderr, "ntzsh: shift: shift count out of range\n");
+            return 1;
+        }
+        for (int i = 0; i < n; i++) free(cf->argv[i]);
+        for (int i = 0; i < cf->argc - n; i++) cf->argv[i] = cf->argv[i + n];
+        cf->argc -= n;
+        if (cf->argv) cf->argv[cf->argc] = NULL;
+        return 0;
+    }
+    if (n > self->script_argc) {
+        fprintf(stderr, "ntzsh: shift: shift count out of range\n");
+        return 1;
+    }
+    for (int i = 0; i < self->script_argc - n; i++) {
+        if (self->script_argv_owned && i < n) free(self->script_argv[i]);
+        self->script_argv[i] = self->script_argv[i + n];
+    }
+    self->script_argc -= n;
+    if (self->script_argv) self->script_argv[self->script_argc] = NULL;
+    return 0;
+}
+
+int builtin_readonly(Shell *self, int argc, char **argv) {
+    if (!self) return 1;
+    int idx = 1;
+    if (idx < argc && strcmp(argv[idx], "-p") == 0) idx++;
+    if (idx < argc && strcmp(argv[idx], "--") == 0) idx++;
+    if (idx >= argc) {
+        shell_vars_print_posix(self, true);
+        return 0;
+    }
+    int ret = 0;
+    for (int i = idx; i < argc; i++) {
+        char *eq = strchr(argv[i], '=');
+        if (eq) {
+            *eq = '\0';
+            if (!shell_var_set_readonly(self, argv[i], eq + 1)) ret = 1;
+            *eq = '=';
+        } else {
+            if (!shell_var_set_readonly(self, argv[i], NULL)) ret = 1;
+        }
+    }
+    return ret;
+}
+
+int builtin_umask(Shell *self, int argc, char **argv) {
+    if (!self) return 1;
+    bool symbolic = false;
+    int idx = 1;
+    if (idx < argc && strcmp(argv[idx], "-S") == 0) { symbolic = true; idx++; }
+    if (idx >= argc) {
+        int m = self->umask_val & 0777;
+        if (symbolic) {
+            int p = (~m) & 0777;
+            printf("u=%s%s%s,g=%s%s%s,o=%s%s%s\n",
+                   (p & 0400) ? "r" : "", (p & 0200) ? "w" : "", (p & 0100) ? "x" : "",
+                   (p & 0040) ? "r" : "", (p & 0020) ? "w" : "", (p & 0010) ? "x" : "",
+                   (p & 0004) ? "r" : "", (p & 0002) ? "w" : "", (p & 0001) ? "x" : "");
+        } else {
+            printf("%04o\n", m);
+        }
+        return 0;
+    }
+    char *endp = NULL;
+    long val = strtol(argv[idx], &endp, 8);
+    if (!argv[idx][0] || (endp && *endp != '\0') || val < 0 || val > 0777) {
+        fprintf(stderr, "ntzsh: umask: %s: invalid octal mode\n", argv[idx]);
+        return 1;
+    }
+    self->umask_val = (int)val;
+    _umask((int)(val & 0600));
+    return 0;
+}
+
+int builtin_times(Shell *self, int argc, char **argv) {
+    (void)self; (void)argc; (void)argv;
+    FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+    double user_s = 0.0, sys_s = 0.0;
+    if (GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        ULARGE_INTEGER u, k;
+        u.LowPart = ft_user.dwLowDateTime;   u.HighPart = ft_user.dwHighDateTime;
+        k.LowPart = ft_kernel.dwLowDateTime; k.HighPart = ft_kernel.dwHighDateTime;
+        user_s = (double)u.QuadPart / 10000000.0;
+        sys_s  = (double)k.QuadPart / 10000000.0;
+    }
+    int um = (int)(user_s / 60.0), sm = (int)(sys_s / 60.0);
+    printf("%dm%.3fs %dm%.3fs\n0m0.000s 0m0.000s\n",
+           um, user_s - um * 60.0, sm, sys_s - sm * 60.0);
+    return 0;
+}
+
+int builtin_hash(Shell *self, int argc, char **argv) {
+    (void)self;
+    if (argc <= 1 || strcmp(argv[1], "-r") == 0) return 0;
+    int ret = 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') continue;
+        if (!is_builtin(argv[i])) {
+            char found[MAX_PATH];
+            if (SearchPathA(NULL, argv[i], ".exe", sizeof(found), found, NULL) == 0 &&
+                SearchPathA(NULL, argv[i], NULL, sizeof(found), found, NULL) == 0) {
+                fprintf(stderr, "ntzsh: hash: %s: not found\n", argv[i]);
+                ret = 1;
+            }
+        }
+    }
+    return ret;
+}
+
+int builtin_set(Shell *self, int argc, char **argv) {
+    if (!self) return 1;
+    if (argc == 1) {
+        shell_vars_print_posix(self, false);
+        return 0;
+    }
+    int idx = 1;
+    bool set_pos = false;
+    while (idx < argc) {
+        const char *a = argv[idx];
+        if (strcmp(a, "--") == 0) {
+            set_pos = true;
+            idx++;
+            break;
+        }
+        if (strcmp(a, "-") == 0) {
+            self->opt_xtrace = false;
+            idx++;
+            break;
+        }
+        if (a[0] == '-' || a[0] == '+') {
+            bool val = (a[0] == '-');
+            if (a[1] == 'o' && a[2] == '\0') {
+                if (idx + 1 >= argc) {
+                    return builtin_setopt(self, 1, argv);
+                }
+                char *one_arg[2] = { argv[0], NULL };
+                char opt_buf[128];
+                snprintf(opt_buf, sizeof(opt_buf), "%c%s", val ? '-' : '+', argv[++idx]);
+                one_arg[1] = opt_buf;
+                if (builtin_setopt(self, 2, one_arg) != 0) return 1;
+                idx++;
+                continue;
+            }
+            for (const char *p = a + 1; *p; p++) {
+                if (*p == 'e') self->opt_errexit = val;
+                else if (*p == 'u') self->opt_nounset = val;
+                else if (*p == 'f') self->opt_noglob = val;
+                else if (*p == 'x') self->opt_xtrace = val;
+                else if (*p == 'a') self->opt_allexport = val;
+                else if (*p == 'C') self->opt_noclobber = val;
+                else {
+                    fprintf(stderr, "ntzsh: set: %c%c: invalid option\n", a[0], *p);
+                    return 1;
+                }
+            }
+            idx++;
+        } else {
+            set_pos = true;
+            break;
+        }
+    }
+    if (set_pos) {
+        int new_argc = argc - idx;
+        if (self->call_stack) {
+            CallFrame *cf = self->call_stack;
+            for (int i = 0; i < cf->argc; i++) free(cf->argv[i]);
+            free(cf->argv);
+            cf->argc = new_argc;
+            cf->argv = new_argc > 0 ? (char **)calloc((size_t)(new_argc + 1), sizeof(char *)) : NULL;
+            for (int i = 0; i < new_argc; i++) cf->argv[i] = _strdup(argv[idx + i]);
+        } else {
+            if (self->script_argv_owned && self->script_argv) {
+                for (int i = 0; i < self->script_argc; i++) free(self->script_argv[i]);
+                free(self->script_argv);
+            }
+            self->script_argc = new_argc;
+            self->script_argv = new_argc > 0 ? (char **)calloc((size_t)(new_argc + 1), sizeof(char *)) : NULL;
+            self->script_argv_owned = (self->script_argv != NULL);
+            for (int i = 0; i < new_argc; i++) self->script_argv[i] = _strdup(argv[idx + i]);
+        }
+    }
+    return 0;
+}
+
+int builtin_type(Shell *self, int argc, char **argv) {
+    return builtin_which(self, argc, argv);
+}
+
+static int fc_resolve_index(HistoryManager *hm, const char *spec, int default_idx) {
+    if (!hm || hm->count == 0) return -1;
+    if (!spec || !*spec) return default_idx;
+    char *endp = NULL;
+    long v = strtol(spec, &endp, 10);
+    if (endp && *endp == '\0') {
+        if (v < 0) {
+            long idx = (long)hm->count + v;
+            if (idx < 0) idx = 0;
+            if (idx >= (long)hm->count) idx = (long)hm->count - 1;
+            return (int)idx;
+        }
+        long idx = (v > 0) ? (v - 1) : 0;
+        if (idx >= (long)hm->count) idx = (long)hm->count - 1;
+        return (int)idx;
+    }
+    size_t slen = strlen(spec);
+    for (int i = (int)hm->count - 1; i >= 0; i--) {
+        if (strncmp(hm->entries[i].line, spec, slen) == 0) return i;
+    }
+    return -1;
+}
+
+int builtin_fc(Shell *self, int argc, char **argv) {
+    if (!self || !self->history_mgr) return 1;
+    HistoryManager *hm = self->history_mgr;
+    bool list_mode = false;
+    bool no_nums = false;
+    bool reverse = false;
+    bool subst_mode = false;
+    const char *editor = NULL;
+
+    int idx = 1;
+    while (idx < argc && argv[idx][0] == '-' && argv[idx][1] != '\0' && !isdigit((unsigned char)argv[idx][1])) {
+        if (strcmp(argv[idx], "--") == 0) { idx++; break; }
+        for (const char *p = argv[idx] + 1; *p; p++) {
+            if (*p == 'l') list_mode = true;
+            else if (*p == 'n') no_nums = true;
+            else if (*p == 'r') reverse = true;
+            else if (*p == 's') subst_mode = true;
+            else if (*p == 'e' && idx + 1 < argc) { editor = argv[++idx]; break; }
+            else {
+                fprintf(stderr, "ntzsh: fc: invalid option: -%c\n", *p);
+                return 1;
+            }
+        }
+        idx++;
+    }
+
+    if (hm->count == 0) {
+        fprintf(stderr, "ntzsh: fc: no history entries\n");
+        return 1;
+    }
+
+    if (subst_mode) {
+        const char *old_pat = NULL;
+        const char *new_pat = NULL;
+        char old_buf[256] = {0};
+        if (idx < argc && strchr(argv[idx], '=') != NULL) {
+            const char *eq = strchr(argv[idx], '=');
+            size_t olen = (size_t)(eq - argv[idx]);
+            if (olen >= sizeof(old_buf)) olen = sizeof(old_buf) - 1;
+            memcpy(old_buf, argv[idx], olen);
+            old_buf[olen] = '\0';
+            old_pat = old_buf;
+            new_pat = eq + 1;
+            idx++;
+        }
+        int target = fc_resolve_index(hm, (idx < argc) ? argv[idx] : NULL, (int)hm->count - 1);
+        if (target < 0 || target >= (int)hm->count) {
+            fprintf(stderr, "ntzsh: fc: history specification out of range\n");
+            return 1;
+        }
+        const char *cmd = hm->entries[target].line;
+        char rewritten[NTZSH_MAX_INPUT];
+        if (old_pat && old_pat[0]) {
+            const char *hit = strstr(cmd, old_pat);
+            if (hit) {
+                size_t pre = (size_t)(hit - cmd);
+                snprintf(rewritten, sizeof(rewritten), "%.*s%s%s", (int)pre, cmd, new_pat ? new_pat : "", hit + strlen(old_pat));
+                cmd = rewritten;
+            }
+        }
+        fprintf(stderr, "%s\n", cmd);
+        return self->vptr->execute_line(self, cmd);
+    }
+
+    int def_first = list_mode ? ((hm->count > 16) ? (int)hm->count - 16 : 0) : (int)hm->count - 1;
+    int first = fc_resolve_index(hm, (idx < argc) ? argv[idx] : NULL, def_first);
+    int last = fc_resolve_index(hm, (idx + 1 < argc) ? argv[idx + 1] : NULL, (int)hm->count - 1);
+    if (first < 0 || last < 0) {
+        fprintf(stderr, "ntzsh: fc: history specification out of range\n");
+        return 1;
+    }
+    if (first > last) { int tmp = first; first = last; last = tmp; reverse = !reverse; }
+
+    if (list_mode) {
+        if (!reverse) {
+            for (int i = first; i <= last; i++) {
+                if (no_nums) printf("\t%s\n", hm->entries[i].line);
+                else printf("%d\t%s\n", i + 1, hm->entries[i].line);
+            }
+        } else {
+            for (int i = last; i >= first; i--) {
+                if (no_nums) printf("\t%s\n", hm->entries[i].line);
+                else printf("%d\t%s\n", i + 1, hm->entries[i].line);
+            }
+        }
+        return 0;
+    }
+
+    char tdir[MAX_PATH], tfile[MAX_PATH];
+    if (GetTempPathA(sizeof(tdir), tdir) == 0 || GetTempFileNameA(tdir, "nfc", 0, tfile) == 0) return 1;
+    FILE *fp = fopen(tfile, "w");
+    if (!fp) { DeleteFileA(tfile); return 1; }
+    for (int i = first; i <= last; i++) fprintf(fp, "%s\n", hm->entries[i].line);
+    fclose(fp);
+
+    char ed_buf[MAX_PATH] = {0};
+    if (!editor) {
+        bool is_set = false;
+        const char *ev = shell_var_get_scalar(self, "FCEDIT", ed_buf, sizeof(ed_buf), &is_set);
+        if (!is_set || !ev || !*ev) ev = shell_var_get_scalar(self, "EDITOR", ed_buf, sizeof(ed_buf), &is_set);
+        editor = (is_set && ev && *ev) ? ev : "notepad.exe";
+    }
+    char ed_cmd[NTZSH_MAX_INPUT];
+    snprintf(ed_cmd, sizeof(ed_cmd), "%s \"%s\"", editor, tfile);
+    int rc = self->vptr->execute_line(self, ed_cmd);
+    if (rc == 0) {
+        FILE *rf = fopen(tfile, "r");
+        if (rf) {
+            char line[NTZSH_MAX_INPUT];
+            while (fgets(line, sizeof(line), rf)) {
+                size_t ll = strlen(line);
+                while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+                if (line[0]) rc = self->vptr->execute_line(self, line);
+            }
+            fclose(rf);
+        }
+    }
+    DeleteFileA(tfile);
+    return rc;
+}
+
+int builtin_newgrp(Shell *self, int argc, char **argv) {
+    (void)self;
+    if (argc > 1 && strcmp(argv[1], "-l") != 0 && strcmp(argv[1], "-") != 0) {
+        fprintf(stderr, "ntzsh: newgrp: Windows has no POSIX group switching (requested '%s')\n", argv[1]);
+        return 1;
     }
     return 0;
 }

@@ -3,9 +3,11 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "self_test.h"
 #include "shell.h"
+#include "shell_utils.h"
 #include "zsh_omz.h"
 #include "unicode_width.h"
 #include "azure.h"
+#include "prompt.h"
 #include "../path/path_utils.h"
 #include "../math/math_eval.h"
 #include "../bsd/bsd_builtins.h"
@@ -139,11 +141,13 @@ static bool run_line_capture(Shell *shell, const char *line, char *out, size_t o
 
 static bool run_ast_capture(Shell *shell, ASTNode *node, char *out, size_t out_sz, int *out_rc) {
     fflush(stdout);
-    char temp_path[MAX_PATH];
-    GetTempPathA(sizeof(temp_path), temp_path);
-    char fname[64];
-    snprintf(fname, sizeof(fname), "ntzsh_test_a_%lu_%d.tmp", GetCurrentProcessId(), rand());
-    strcat(temp_path, fname);
+    char temp_dir[MAX_PATH] = {0};
+    char temp_path[MAX_PATH] = {0};
+    DWORD tp_len = GetTempPathA(sizeof(temp_dir), temp_dir);
+    if (tp_len == 0 || tp_len >= sizeof(temp_dir) ||
+        GetTempFileNameA(temp_dir, "nza", 0, temp_path) == 0) {
+        return false;
+    }
 
     FILE *tmp = fopen(temp_path, "w");
     if (!tmp) return false;
@@ -1387,8 +1391,12 @@ static bool test_omz_arrays_and_param_flags(Shell *shell, char *err, size_t err_
 }
 
 static bool test_omz_fpath_autoload_and_always(Shell *shell, char *err, size_t err_sz) {
-    char temp_dir[MAX_PATH];
-    GetTempPathA(sizeof(temp_dir), temp_dir);
+    char temp_dir[MAX_PATH] = {0};
+    DWORD tp_len = GetTempPathA(sizeof(temp_dir), temp_dir);
+    if (tp_len == 0 || tp_len >= sizeof(temp_dir)) {
+        snprintf(err, err_sz, "GetTempPathA failed");
+        return false;
+    }
     size_t tlen = strlen(temp_dir);
     if (tlen > 0 && (temp_dir[tlen - 1] == '\\' || temp_dir[tlen - 1] == '/')) temp_dir[tlen - 1] = '\0';
 
@@ -2167,6 +2175,454 @@ static bool test_omz_theme_zparseopts_datetime_and_procsub(Shell *shell, char *e
     return true;
 }
 
+static bool test_omz_compsys_state_and_exotic_flags(Shell *shell, char *err, size_t err_sz) {
+    /* 1. Cursor-aware _arguments state transition (returns 300) & exclusion prefix */
+    shell->vptr->execute_line(shell, "words=(mycmd sub)");
+    SetEnvironmentVariableA("CURRENT", "2");
+    zsh_compadd_clear(shell);
+    int rc = shell->vptr->execute_line(shell, "_arguments -C '(-b)-a[alpha]' '1:cmd:->subcmd'");
+    char st_buf[64] = {0};
+    GetEnvironmentVariableA("state", st_buf, sizeof(st_buf));
+    if (rc != 300 || strcmp(st_buf, "subcmd") != 0 || shell->compadd_count < 1 ||
+        strcmp(shell->compadd_items[0].word, "-a") != 0) {
+        snprintf(err, err_sz, "_arguments state machine failed: rc=%d state='%s' cnt=%d",
+                 rc, st_buf, shell->compadd_count);
+        return false;
+    }
+
+    /* 2. _describe with escaped colon */
+    zsh_compadd_clear(shell);
+    shell->vptr->execute_line(shell, "darr=('foo\\:bar:mydesc')");
+    rc = shell->vptr->execute_line(shell, "_describe -t cmds 'commands' darr");
+    if (rc != 0 || shell->compadd_count != 1 || strcmp(shell->compadd_items[0].word, "foo:bar") != 0 ||
+        !shell->compadd_items[0].desc || strcmp(shell->compadd_items[0].desc, "mydesc") != 0) {
+        snprintf(err, err_sz, "_describe escaped colon failed: rc=%d cnt=%d", rc, shell->compadd_count);
+        return false;
+    }
+    zsh_compadd_clear(shell);
+
+    /* 3. Exotic parameter flags: (M)#, (s:, :), (j:--:), (O), (u), setopt compat */
+    SetEnvironmentVariableA("PVAL", "prefix_rest");
+    SetEnvironmentVariableA("CSV", "a, b, c");
+    SetEnvironmentVariableA("WORDS", "b a b c");
+    char out[256] = {0};
+    shell_expand_variables(shell, "${(M)PVAL#pre*_}|${(s:, :)CSV}|${(j:--:)${(O)${(u)WORDS}}}", out, sizeof(out));
+    if (strcmp(out, "prefix_|a b c|c--b--a") != 0) {
+        snprintf(err, err_sz, "exotic parameter flags mismatch: '%s'", out);
+        return false;
+    }
+    rc = shell->vptr->execute_line(shell, "setopt glob_dots null_glob sh_word_split");
+    if (rc != 0) {
+        snprintf(err, err_sz, "setopt OMZ compat failed: rc=%d", rc);
+        return false;
+    }
+
+    /* 4. compstate[unambiguous]/[exact], legacy compctl, and niche zmodload modules */
+    zsh_compadd_clear(shell);
+    SetEnvironmentVariableA("PREFIX", "alpha");
+    shell->vptr->execute_line(shell, "compadd alpha alphabeta");
+    const char *unamb = shell_assoc_get(shell, "compstate", "unambiguous");
+    const char *exact = shell_assoc_get(shell, "compstate", "exact");
+    if (!unamb || strcmp(unamb, "alpha") != 0 || !exact || strcmp(exact, "accept") != 0) {
+        snprintf(err, err_sz, "compstate unambiguous/exact failed: unamb='%s' exact='%s'",
+                 unamb ? unamb : "(null)", exact ? exact : "(null)");
+        return false;
+    }
+    zsh_compadd_clear(shell);
+
+    shell->vptr->execute_line(shell, "ctlarr=(start stop); compctl -k ctlarr myctl");
+    bool found_ctl = false;
+    for (int i = 0; i < shell->compdef_count; i++) {
+        if (strcmp(shell->compdefs[i].cmd, "myctl") == 0 &&
+            strcmp(shell->compdefs[i].words, "start stop") == 0) {
+            found_ctl = true;
+            break;
+        }
+    }
+    if (!found_ctl) {
+        snprintf(err, err_sz, "compctl -k failed to register myctl");
+        return false;
+    }
+
+    if (shell->vptr->execute_line(shell, "zmodload zsh/system") != 0 ||
+        shell->vptr->execute_line(shell, "zmodload -e zsh/computil") != 0 ||
+        shell->vptr->execute_line(shell, "zmodload -e zsh/nonexistent_mod") == 0) {
+        snprintf(err, err_sz, "zmodload virtual/query failed");
+        return false;
+    }
+    const char *spid = shell_assoc_get(shell, "sysparams", "pid");
+    if (!spid || !*spid) {
+        snprintf(err, err_sz, "zsh/system sysparams[pid] missing");
+        return false;
+    }
+    return true;
+}
+
+static bool test_omz_zle_compsys_v2(Shell *shell, char *err, size_t err_sz) {
+    char out[1024] = {0};
+    int rc = 0;
+
+    /* 1. Compsys -> ZLE Tab wiring & _arguments exclusion */
+    if (!run_line_capture(shell, "_mycmp() { _arguments '(-a)-a[alpha]' '(-a)-b[beta]' '-c[gamma]'; }\ncompdef _mycmp mycmd", out, sizeof(out), &rc) || rc != 0) {
+        snprintf(err, err_sz, "compdef setup failed");
+        return false;
+    }
+    int c1 = zsh_compsys_complete(shell, "mycmd ", 6, "");
+    if (c1 < 3) {
+        snprintf(err, err_sz, "expected >=3 compsys candidates, got %d", c1);
+        return false;
+    }
+    int c2 = zsh_compsys_complete(shell, "mycmd -a ", 9, "");
+    bool has_b = false, has_c = false;
+    for (int i = 0; i < shell->compadd_count; i++) {
+        if (shell->compadd_items[i].word && strcmp(shell->compadd_items[i].word, "-b") == 0) has_b = true;
+        if (shell->compadd_items[i].word && strcmp(shell->compadd_items[i].word, "-c") == 0) has_c = true;
+    }
+    if (c2 < 1 || has_b || !has_c) {
+        snprintf(err, err_sz, "expected -c kept and -b excluded when -a present (c2=%d, has_b=%d, has_c=%d)", c2, (int)has_b, (int)has_c);
+        return false;
+    }
+
+    /* 2. Builtin zle widget dispatch + POSTDISPLAY + LBUFFER/RBUFFER sync */
+    if (!run_line_capture(shell, "_myw() { zle end-of-line; zle -M hint_ok; }\nzle -N myw _myw", out, sizeof(out), &rc) || rc != 0) {
+        snprintf(err, err_sz, "zle widget setup failed");
+        return false;
+    }
+    char zbuf[128] = "hello";
+    int zcur = 1;
+    int zlen = 5;
+    if (!zsh_zle_invoke_widget(shell, "myw", zbuf, &zcur, &zlen, sizeof(zbuf)) || zcur != 5) {
+        snprintf(err, err_sz, "zle end-of-line did not move cursor to 5 (got %d)", zcur);
+        return false;
+    }
+    char pd[64] = {0};
+    if (GetEnvironmentVariableA("POSTDISPLAY", pd, sizeof(pd)) == 0 || strcmp(pd, "hint_ok") != 0) {
+        snprintf(err, err_sz, "POSTDISPLAY mismatch: '%s'", pd);
+        return false;
+    }
+    SetEnvironmentVariableA("POSTDISPLAY", NULL);
+
+    /* 3. Array filtering (:#, :|, :*), (I:2:), (#i), and ^pat */
+    if (!run_line_capture(shell,
+            "a=(foo.c bar.tmp baz.c); b=(bar.tmp); "
+            "echo \"${a:#*.tmp}|${(M)a:#*.c}|${a:|b}|${a:*b}\"",
+            out, sizeof(out), &rc) || rc != 0 ||
+        strstr(out, "foo.c baz.c|foo.c baz.c|foo.c baz.c|bar.tmp") == NULL) {
+        snprintf(err, err_sz, "array filter expansion failed: '%s'", out);
+        return false;
+    }
+    if (!run_line_capture(shell,
+            "s=x1x2x3; echo \"${(I:2:)s/x/Y}\"; "
+            "if [[ FooBar == (#i)foo* ]] && [[ abc.txt == ^*.log ]]; then echo GLOB_OK; fi",
+            out, sizeof(out), &rc) || rc != 0 ||
+        strstr(out, "x1Y2x3") == NULL || strstr(out, "GLOB_OK") == NULL) {
+        snprintf(err, err_sz, "(I:2:) / (#i) / ^pat failed: '%s'", out);
+        return false;
+    }
+    return true;
+}
+
+static bool test_strbuf_and_long_paths(Shell *shell, char *err, size_t err_sz) {
+    (void)shell;
+    StrBuf sb;
+    strbuf_init(&sb, 16);
+    for (int i = 0; i < 600; i++) {
+        if (!strbuf_append(&sb, "0123456789abcdef0123456789abcdef")) {
+            strbuf_free(&sb);
+            snprintf(err, err_sz, "strbuf_append failed at i=%d", i);
+            return false;
+        }
+    }
+    if (sb.oom || sb.len != 19200 || strlen(sb.data) != 19200) {
+        size_t got = sb.len;
+        strbuf_free(&sb);
+        snprintf(err, err_sz, "StrBuf growth mismatch: len=%zu", got);
+        return false;
+    }
+    strbuf_free(&sb);
+
+    char long_in[320];
+    strcpy(long_in, "/c/");
+    for (int i = 0; i < 29; i++) strcat(long_in, "subdir123/");
+    wchar_t wide_out[512] = {0};
+    if (!path_to_win32_long_w(long_in, wide_out, 512) || wcsncmp(wide_out, L"\\\\?\\C:\\", 7) != 0) {
+        snprintf(err, err_sz, "path_to_win32_long_w did not produce \\\\?\\C:\\ prefix");
+        return false;
+    }
+    return true;
+}
+
+static bool test_adaptive_light_dark_prompt(Shell *shell, char *err, size_t err_sz) {
+    char saved_theme[64] = {0};
+    bool has_saved = false;
+    const char *cur_theme = getenv("NTZSH_THEME");
+    if (cur_theme && cur_theme[0]) {
+        snprintf(saved_theme, sizeof(saved_theme), "%s", cur_theme);
+        has_saved = true;
+    }
+    bool prev_light = shell->prompt_light_bg;
+
+    _putenv_s("NTZSH_THEME", "light");
+    if (!shell_detect_light_background()) {
+        _putenv_s("NTZSH_THEME", has_saved ? saved_theme : "");
+        shell->prompt_light_bg = prev_light;
+        shell_apply_adaptive_palette(shell, true);
+        snprintf(err, err_sz, "NTZSH_THEME=light did not select light mode");
+        return false;
+    }
+    shell->prompt_light_bg = true;
+    shell_apply_adaptive_palette(shell, true);
+
+    char prompt_buf[512] = {0};
+    shell_format_prompt_str(shell, "%n", prompt_buf, sizeof(prompt_buf));
+    if (strstr(prompt_buf, "\x1b[38;2;24;90;180m") == NULL) {
+        _putenv_s("NTZSH_THEME", has_saved ? saved_theme : "");
+        shell->prompt_light_bg = prev_light;
+        shell_apply_adaptive_palette(shell, true);
+        snprintf(err, err_sz, "light prompt palette missing expected user RGB: '%s'", prompt_buf);
+        return false;
+    }
+
+    _putenv_s("NTZSH_THEME", "dark");
+    if (shell_detect_light_background()) {
+        _putenv_s("NTZSH_THEME", has_saved ? saved_theme : "");
+        shell->prompt_light_bg = prev_light;
+        shell_apply_adaptive_palette(shell, true);
+        snprintf(err, err_sz, "NTZSH_THEME=dark did not select dark mode");
+        return false;
+    }
+    shell->prompt_light_bg = false;
+    shell_apply_adaptive_palette(shell, true);
+    memset(prompt_buf, 0, sizeof(prompt_buf));
+    shell_format_prompt_str(shell, "%n", prompt_buf, sizeof(prompt_buf));
+    if (strstr(prompt_buf, "\x1b[38;2;24;90;180m") != NULL) {
+        _putenv_s("NTZSH_THEME", has_saved ? saved_theme : "");
+        shell->prompt_light_bg = prev_light;
+        shell_apply_adaptive_palette(shell, true);
+        snprintf(err, err_sz, "dark prompt palette still emitted light user RGB: '%s'", prompt_buf);
+        return false;
+    }
+
+    _putenv_s("NTZSH_THEME", has_saved ? saved_theme : "");
+    shell->prompt_light_bg = prev_light;
+    shell_apply_adaptive_palette(shell, true);
+    return true;
+}
+
+static bool test_posix_compliance_fixes(Shell *shell, char *err, size_t err_sz) {
+    char out[512];
+    int rc = -1;
+    bool ok;
+
+    /* 1. Builtins: :, set --, shift, "$@", command, type in posix mode */
+    ok = run_line_capture(shell,
+                          "emulate -L sh; : ignored; "
+                          "set -- 'a b' c d; shift; "
+                          "for x in \"$@\"; do printf '[%s]' \"$x\"; done; "
+                          "command echo ' ok'",
+                          out, sizeof(out), &rc);
+    if (!ok || rc != 0 || strcmp(out, "[c][d] ok\n") != 0) {
+        snprintf(err, err_sz, "POSIX builtins/: /set --/shift/\"$@\" failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 2. Quoting, backticks, $(...) newline & subshell isolation, uncolonized ${var-word}, IFS */
+    ok = run_line_capture(shell,
+                          "emulate -L sh; X=42; ISO=orig; EMPTY=''; IFS=:; VAL='p:q r'; "
+                          "A=\"it's $X\"; B=`echo bt`; C=$(ISO=mut; printf '1\\n2'); "
+                          "printf '%s|%s|%s|%s|%s|%s' \"$A\" \"$B\" \"$C\" \"$ISO\" \"${EMPTY-fb}\" \"${EMPTY:-fb}\"",
+                          out, sizeof(out), &rc);
+    if (!ok || rc != 0 || (strcmp(out, "it's 42|bt|1\n2|orig||fb") != 0 && strcmp(out, "it's 42|bt|1\r\n2|orig||fb") != 0)) {
+        snprintf(err, err_sz, "POSIX expand/quoting/subshell failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 3. IFS word splitting, unexported var isolation & ! negation */
+    ok = run_line_capture(shell,
+                          "emulate -L sh; IFS=:; S='one:two three'; "
+                          "for w in $S; do printf '<%s>' \"$w\"; done; "
+                          "if ! false; then printf '|neg'; fi",
+                          out, sizeof(out), &rc);
+    if (!ok || rc != 0 || strcmp(out, "<one><two three>|neg") != 0) {
+        snprintf(err, err_sz, "POSIX IFS/negation failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 4. Readonly enforcement & umask */
+    ok = run_line_capture(shell,
+                          "readonly RO_TEST=locked; "
+                          "RO_TEST=changed 2>/dev/null; printf '%d|%s' $? \"$RO_TEST\"; "
+                          "umask 027; umask; umask 022",
+                          out, sizeof(out), &rc);
+    if (!ok || strcmp(out, "1|locked0027\n") != 0) {
+        snprintf(err, err_sz, "POSIX readonly/umask failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 5. Custom fd redirection (3>file, >&3) and noclobber (>|) */
+    char tdir[MAX_PATH], tfile[MAX_PATH];
+    if (!GetTempPathA(sizeof(tdir), tdir) || !GetTempFileNameA(tdir, "nzx", 0, tfile)) {
+        snprintf(err, err_sz, "GetTempFileNameA failed");
+        return false;
+    }
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+             "set -C; echo first >| \"%s\"; echo second > \"%s\" 2>/dev/null; "
+             "printf 'nc=%%d|' $?; "
+             "echo fd3 3>| \"%s\" >&3 3>&-; cat \"%s\"",
+             tfile, tfile, tfile, tfile);
+    ok = run_line_capture(shell, cmd, out, sizeof(out), &rc);
+    shell->opt_noclobber = false;
+    DeleteFileA(tfile);
+    if (!ok || strcmp(out, "nc=1|fd3\n") != 0) {
+        snprintf(err, err_sz, "POSIX fd3/noclobber failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 6. trap USR1 + kill -USR1 $$, newgrp, ~user tilde, fc -l/-s, and ${var:?msg} abort */
+    ok = run_line_capture(shell,
+                          "trap 'printf got_usr1' USR1; kill -USR1 $$; trap - USR1; "
+                          "newgrp -l; printf '|ng=%d' $?; "
+                          "LC_ALL=C; export LC_ALL; "
+                          "printf '|%s' \"$(${UNSET_X:?boom} 2>/dev/null; echo after)\"",
+                          out, sizeof(out), &rc);
+    if (!ok || strcmp(out, "got_usr1|ng=0|") != 0) {
+        snprintf(err, err_sz, "POSIX trap/newgrp/?-abort failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    if (shell->history_mgr) {
+        shell->history_mgr->vptr->add(shell->history_mgr, "echo fc_alpha");
+        ok = run_line_capture(shell, "fc -l -2; fc -s alpha=beta echo", out, sizeof(out), &rc);
+        if (!ok || strstr(out, "echo fc_alpha") == NULL || strstr(out, "fc_beta") == NULL) {
+            snprintf(err, err_sz, "POSIX fc -l/-s failed (rc=%d, out='%s')", rc, out);
+            return false;
+        }
+    }
+
+    /* 7. Automatic ERR trap, subshell EXIT trap isolation, 126 on directory exec */
+    ok = run_line_capture(shell,
+                          "emulate -L sh; "
+                          "trap 'printf \"err_hit|\"' ERR; false; ! false; trap - ERR; "
+                          "trap 'printf parent_exit' EXIT; (trap 'printf sub_exit' EXIT; :); "
+                          "trap - EXIT; "
+                          "./src 2>/dev/null; printf '|d=%d' $?",
+                          out, sizeof(out), &rc);
+    if (!ok || strcmp(out, "err_hit|sub_exit|d=126") != 0) {
+        snprintf(err, err_sz, "POSIX ERR/subshell-EXIT/126 failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 8. Ordered redirections (2>&1 >file), unquoted vs quoted heredoc, AST_PIPELINE pipefail */
+    char tdir2[MAX_PATH], tfile2[MAX_PATH];
+    if (!GetTempPathA(sizeof(tdir2), tdir2) || !GetTempFileNameA(tdir2, "nzr", 0, tfile2)) {
+        snprintf(err, err_sz, "GetTempFileNameA failed");
+        return false;
+    }
+    char cmd8[1024];
+    snprintf(cmd8, sizeof(cmd8),
+             "emulate -L sh\nset -o pipefail\n"
+             "sh_err() { echo out_msg; echo err_msg >&2; }\n"
+             "sh_err 2>&1 > \"%s\"\nprintf '|f='\ncat \"%s\"\n"
+             "if true; then false; fi | true\nprintf '|pf=%%d' $?",
+             tfile2, tfile2);
+    ok = run_line_capture(shell, cmd8, out, sizeof(out), &rc);
+    shell->opt_pipefail = false;
+    DeleteFileA(tfile2);
+    if (!ok || (strcmp(out, "err_msg\n|f=out_msg\n|pf=1") != 0 && strcmp(out, "err_msg\r\n|f=out_msg\r\n|pf=1") != 0)) {
+        snprintf(err, err_sz, "POSIX ordered-redir/pipefail failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    const char *hd_script =
+        "HDV=expanded\n"
+        "cat << EOF\n"
+        "$HDV\n"
+        "EOF\n"
+        "cat << 'EOF'\n"
+        "$HDV\n"
+        "EOF\n";
+    ok = run_line_capture(shell, hd_script, out, sizeof(out), &rc);
+    if (!ok || rc != 0 || (strcmp(out, "expanded\n$HDV\n") != 0 && strcmp(out, "expanded\r\n$HDV\r\n") != 0)) {
+        snprintf(err, err_sz, "POSIX heredoc expand failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    /* 9. POSIX Core Utilities: cp, mv, rm, date, expr, pathchk, getconf, dd */
+    char udir[MAX_PATH], uf1[MAX_PATH], uf2[MAX_PATH], uf3[MAX_PATH];
+    if (!GetTempPathA(sizeof(udir), udir) || !GetTempFileNameA(udir, "nzu", 0, uf1)) {
+        snprintf(err, err_sz, "GetTempFileNameA failed");
+        return false;
+    }
+    snprintf(uf2, sizeof(uf2), "%s.cp", uf1);
+    snprintf(uf3, sizeof(uf3), "%s.mv", uf1);
+    char cmd9[2048];
+    snprintf(cmd9, sizeof(cmd9),
+             "echo hello_u > \"%s\"; cp \"%s\" \"%s\"; mv \"%s\" \"%s\"; cat \"%s\"; rm -f \"%s\" \"%s\"; "
+             "expr 6 '*' 7; expr 'abcdef' : 'ab\\(cd\\)'; "
+             "date -u +%%Y >/dev/null && getconf _POSIX_VERSION; "
+             "pathchk -p /good/path_1; printf 'pc=%%d' $?",
+             uf1, uf1, uf2, uf2, uf3, uf3, uf1, uf3);
+    ok = run_line_capture(shell, cmd9, out, sizeof(out), &rc);
+    DeleteFileA(uf1); DeleteFileA(uf2); DeleteFileA(uf3);
+    if (!ok || rc != 0 || strstr(out, "hello_u") == NULL || strstr(out, "42") == NULL ||
+        strstr(out, "cd") == NULL || strstr(out, "200809") == NULL || strstr(out, "pc=0") == NULL) {
+        snprintf(err, err_sz, "POSIX core utilities failed (rc=%d, out='%s')", rc, out);
+        return false;
+    }
+
+    return true;
+}
+
+static bool test_doas_cli_and_fail_closed(Shell *shell, char *err, size_t err_sz) {
+    char out[1024] = {0};
+    int rc = -1;
+
+    char *wargv[] = { "which", "doas", NULL };
+    if (!run_cmd_capture(cmd_which, shell, 2, wargv, out, sizeof(out), &rc) ||
+        rc != 0 || strstr(out, "doas") == NULL) {
+        snprintf(err, err_sz, "which doas failed: '%s'", out);
+        return false;
+    }
+
+    char *hargv[] = { "doas", "--help", NULL };
+    if (!run_cmd_capture(cmd_doas, shell, 2, hargv, out, sizeof(out), &rc) ||
+        rc != 0 || strstr(out, "usage: doas") == NULL) {
+        snprintf(err, err_sz, "doas --help failed (rc=%d): '%s'", rc, out);
+        return false;
+    }
+
+    char *eargv[] = { "doas", NULL };
+    if (!run_cmd_capture(cmd_doas, shell, 1, eargv, out, sizeof(out), &rc) || rc == 0) {
+        snprintf(err, err_sz, "doas with no args should fail closed");
+        return false;
+    }
+
+    char *uargv[] = { "doas", "-u", NULL };
+    if (!run_cmd_capture(cmd_doas, shell, 2, uargv, out, sizeof(out), &rc) || rc == 0) {
+        snprintf(err, err_sz, "doas -u without username should fail closed");
+        return false;
+    }
+
+    char *badargv[] = { "doas", "-Z", "true", NULL };
+    if (!run_cmd_capture(cmd_doas, shell, 3, badargv, out, sizeof(out), &rc) || rc == 0) {
+        snprintf(err, err_sz, "doas -Z should fail closed");
+        return false;
+    }
+
+    if (doas_run_worker("") == 0) {
+        snprintf(err, err_sz, "doas_run_worker with empty pipe prefix should fail closed");
+        return false;
+    }
+
+    if (doas_ipc_self_test() != 0) {
+        snprintf(err, err_sz, "doas_ipc_self_test failed IPC worker roundtrip");
+        return false;
+    }
+
+    return true;
+}
+
 /* ========================================================================= */
 /*                          3. SUITE DEFINITION                              */
 /* ========================================================================= */
@@ -2254,6 +2710,12 @@ static const TestCase g_tests[] = {
     { "Shell State, Environment & Syntax", "POSIX shebang, /dev/*, <(cmd), test -x & UAX #29", test_posix_compat_enhancements },
     { "Shell State, Environment & Syntax", "Azure prompt badge, azsub switcher & az compdef", test_azure_integration },
     { "Shell State, Environment & Syntax", "OMZ %F/%B/%(?) escapes, zparseopts, strftime & >()", test_omz_theme_zparseopts_datetime_and_procsub },
+    { "Shell State, Environment & Syntax", "Compsys state machine & exotic parameter flags", test_omz_compsys_state_and_exotic_flags },
+    { "Shell State, Environment & Syntax", "Compsys->ZLE Tab, builtin zle & array/glob v2", test_omz_zle_compsys_v2 },
+    { "Shell State, Environment & Syntax", "Growable StrBuf & Win32 \\\\?\\ long-path support", test_strbuf_and_long_paths },
+    { "Shell State, Environment & Syntax", "Adaptive light/dark prompt theme & palette", test_adaptive_light_dark_prompt },
+    { "Shell State, Environment & Syntax", "POSIX builtins, expansions, IFS, redir & ! negation", test_posix_compliance_fixes },
+    { "Security Invariants", "doas builtin resolution, CLI & fail-closed checks", test_doas_cli_and_fail_closed },
 
     { NULL, NULL, NULL }
 };

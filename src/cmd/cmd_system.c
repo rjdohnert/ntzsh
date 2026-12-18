@@ -48,9 +48,12 @@ void cmd_print_volume_header(const char *root_path) {
     if (root_path && strlen(root_path) >= 2 && root_path[1] == ':') {
         snprintf(drive_root, sizeof(drive_root), "%c:\\", root_path[0]);
     } else {
-        char cur[MAX_PATH];
-        GetCurrentDirectoryA(sizeof(cur), cur);
-        snprintf(drive_root, sizeof(drive_root), "%c:\\", cur[0]);
+        char cur[MAX_PATH] = {0};
+        if (GetCurrentDirectoryA(sizeof(cur), cur) > 0 && cur[0]) {
+            snprintf(drive_root, sizeof(drive_root), "%c:\\", cur[0]);
+        } else {
+            snprintf(drive_root, sizeof(drive_root), "C:\\");
+        }
     }
 
     char drive_letter = drive_root[0];
@@ -102,9 +105,12 @@ int cmd_vol(Shell *self, int argc, char **argv) {
             snprintf(target_root, sizeof(target_root), "%c:\\", win32_path[0]);
         }
     } else {
-        char cur[MAX_PATH];
-        GetCurrentDirectoryA(sizeof(cur), cur);
-        snprintf(target_root, sizeof(target_root), "%c:\\", cur[0]);
+        char cur[MAX_PATH] = {0};
+        if (GetCurrentDirectoryA(sizeof(cur), cur) > 0 && cur[0]) {
+            snprintf(target_root, sizeof(target_root), "%c:\\", cur[0]);
+        } else {
+            snprintf(target_root, sizeof(target_root), "C:\\");
+        }
     }
 
     cmd_print_volume_header(target_root);
@@ -169,9 +175,9 @@ int cmd_attrib(Shell *self, int argc, char **argv) {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)    a_str[2] = 'H';
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)    a_str[4] = 'S';
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)  a_str[6] = 'R';
-                char full_path[MAX_PATH];
-                GetFullPathNameA(fd.cFileName, sizeof(full_path), full_path, NULL);
-                printf("%s %s\n", a_str, full_path);
+                char full_path[MAX_PATH] = {0};
+                DWORD fn = GetFullPathNameA(fd.cFileName, sizeof(full_path), full_path, NULL);
+                printf("%s %s\n", a_str, (fn > 0 && fn < sizeof(full_path)) ? full_path : fd.cFileName);
             } while (FindNextFileA(hFind, &fd));
             FindClose(hFind);
         }
@@ -318,8 +324,8 @@ int cmd_choice(Shell *self, int argc, char **argv) {
     }
     fflush(stdout);
 
-    int elapsed_ms = 0;
-    int limit_ms = (timeout_sec > 0) ? (timeout_sec * 1000) : -1;
+    long long elapsed_ms = 0;
+    long long limit_ms = (timeout_sec > 0) ? ((long long)timeout_sec * 1000LL) : -1LL;
 
     while (1) {
         if (limit_ms > 0 && elapsed_ms >= limit_ms) {

@@ -43,32 +43,49 @@ int cmd_mktemp(Shell *self, int argc, char **argv) {
     }
 
     char final_path[MAX_PATH];
+    char win32_path[MAX_PATH];
     DWORD pid = GetCurrentProcessId();
-    unsigned int r = (unsigned int)(rand() ^ (uintptr_t)&pid);
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    unsigned long long rng = ((unsigned long long)qpc.QuadPart << 16) ^ GetTickCount64() ^ ((unsigned long long)pid << 32) ^ (uintptr_t)&pid;
 
-    if (template_str) {
-        snprintf(final_path, sizeof(final_path), "%s", template_str);
-        char *xs = strstr(final_path, "XXXXXX");
-        if (xs) {
-            snprintf(xs, 7, "%06x", r & 0xFFFFFF);
+    for (int attempt = 0; attempt < 100; attempt++) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        unsigned int r = (unsigned int)(rng & 0xFFFFFFu);
+
+        if (template_str) {
+            snprintf(final_path, sizeof(final_path), "%s", template_str);
+            char *xs = strstr(final_path, "XXXXXX");
+            if (xs) {
+                char hexbuf[7];
+                snprintf(hexbuf, sizeof(hexbuf), "%06x", r);
+                memcpy(xs, hexbuf, 6);
+            }
+        } else {
+            snprintf(final_path, sizeof(final_path), "%s%s.%lu.%06x", temp_dir, prefix, pid, r);
         }
-    } else {
-        snprintf(final_path, sizeof(final_path), "%s%s.%lu.%06x", temp_dir, prefix, pid, r & 0xFFFFFF);
-    }
 
-    if (!dry_run) {
+        path_to_win32(final_path, win32_path, sizeof(win32_path));
+        if (dry_run) break;
+
         if (make_dir) {
-            if (!CreateDirectoryA(final_path, NULL)) {
+            if (CreateDirectoryA(win32_path, NULL)) break;
+            if (GetLastError() != ERROR_ALREADY_EXISTS || attempt == 99) {
                 if (!quiet) fprintf(stderr, "mktemp: cannot create directory %s\n", final_path);
                 return 1;
             }
         } else {
-            HANDLE hFile = CreateFileA(final_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hFile == INVALID_HANDLE_VALUE) {
+            HANDLE hFile = CreateFileA(win32_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                CloseHandle(hFile);
+                break;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS || attempt == 99) {
                 if (!quiet) fprintf(stderr, "mktemp: cannot create file %s\n", final_path);
                 return 1;
             }
-            CloseHandle(hFile);
         }
     }
 
@@ -299,6 +316,7 @@ int cmd_mkfifo(Shell *self, int argc, char **argv) {
         char pipe_name[MAX_PATH];
         if (strncmp(name, "\\\\.\\pipe\\", 9) == 0) {
             strncpy(pipe_name, name, sizeof(pipe_name) - 1);
+            pipe_name[sizeof(pipe_name) - 1] = '\0';
         } else {
             snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\%s", name);
         }
@@ -635,43 +653,57 @@ int cmd_join(Shell *self, int argc, char **argv) {
     }
 
     /* Read lines from file2 into memory */
-    char f2_lines[1024][256];
+    char (*f2_lines)[256] = malloc(1024 * sizeof(*f2_lines));
+    char *l1 = (char *)malloc(NTZSH_MAX_INPUT);
+    char *l1_copy = (char *)malloc(NTZSH_MAX_INPUT);
+    if (!f2_lines || !l1 || !l1_copy) {
+        free(f2_lines);
+        free(l1);
+        free(l1_copy);
+        fclose(fp1);
+        fclose(fp2);
+        return 1;
+    }
     int f2_count = 0;
     char lbuf[256];
     while (f2_count < 1024 && fgets(lbuf, sizeof(lbuf), fp2)) {
         size_t len = strlen(lbuf);
         if (len > 0 && lbuf[len - 1] == '\n') lbuf[--len] = '\0';
         if (len > 0 && lbuf[len - 1] == '\r') lbuf[--len] = '\0';
-        strncpy(f2_lines[f2_count++], lbuf, sizeof(f2_lines[0]) - 1);
+        strncpy(f2_lines[f2_count], lbuf, sizeof(f2_lines[0]) - 1);
+        f2_lines[f2_count][sizeof(f2_lines[0]) - 1] = '\0';
+        f2_count++;
     }
     fclose(fp2);
 
-    char l1[NTZSH_MAX_INPUT];
-    while (fgets(l1, sizeof(l1), fp1)) {
+    char dstr[2] = { delim, '\0' };
+    const char *delims = (delim == ' ') ? " \t" : dstr;
+    while (fgets(l1, NTZSH_MAX_INPUT, fp1)) {
         size_t len = strlen(l1);
         if (len > 0 && l1[len - 1] == '\n') l1[--len] = '\0';
         if (len > 0 && l1[len - 1] == '\r') l1[--len] = '\0';
 
-        char l1_copy[NTZSH_MAX_INPUT];
-        strncpy(l1_copy, l1, sizeof(l1_copy) - 1);
-        char *tok1 = strtok(l1_copy, delim == ' ' ? " \t" : ",");
+        strncpy(l1_copy, l1, NTZSH_MAX_INPUT - 1);
+        l1_copy[NTZSH_MAX_INPUT - 1] = '\0';
+        char *tok1 = strtok(l1_copy, delims);
         char k1[128] = {0};
         int c = 1;
         while (tok1) {
             if (c == f1_field) { strncpy(k1, tok1, sizeof(k1) - 1); break; }
-            tok1 = strtok(NULL, delim == ' ' ? " \t" : ",");
+            tok1 = strtok(NULL, delims);
             c++;
         }
 
         for (int j = 0; j < f2_count; j++) {
             char l2_copy[256];
             strncpy(l2_copy, f2_lines[j], sizeof(l2_copy) - 1);
-            char *tok2 = strtok(l2_copy, delim == ' ' ? " \t" : ",");
+            l2_copy[sizeof(l2_copy) - 1] = '\0';
+            char *tok2 = strtok(l2_copy, delims);
             char k2[128] = {0};
             int c2 = 1;
             while (tok2) {
                 if (c2 == f2_field) { strncpy(k2, tok2, sizeof(k2) - 1); break; }
-                tok2 = strtok(NULL, delim == ' ' ? " \t" : ",");
+                tok2 = strtok(NULL, delims);
                 c2++;
             }
 
@@ -681,6 +713,9 @@ int cmd_join(Shell *self, int argc, char **argv) {
         }
     }
 
+    free(f2_lines);
+    free(l1);
+    free(l1_copy);
     fclose(fp1);
     fflush(stdout);
     return 0;
@@ -732,22 +767,33 @@ int cmd_tsort(Shell *self, int argc, char **argv) {
         }
     }
 
-    TSortNode nodes[MAX_TSORT_NODES];
+    TSortNode *nodes = (TSortNode *)calloc(MAX_TSORT_NODES, sizeof(TSortNode));
     int node_count = 0;
-    TSortEdge edges[MAX_TSORT_NODES * 4];
+    TSortEdge *edges = (TSortEdge *)calloc(MAX_TSORT_NODES * 4, sizeof(TSortEdge));
     int edge_count = 0;
+    bool *removed = (bool *)calloc(MAX_TSORT_NODES, sizeof(bool));
+    if (!nodes || !edges || !removed) {
+        free(nodes);
+        free(edges);
+        free(removed);
+        if (fp != stdin) fclose(fp);
+        return 1;
+    }
 
     char tok1[128], tok2[128];
     while (fscanf(fp, "%127s", tok1) == 1) {
         if (fscanf(fp, "%127s", tok2) != 1) {
             fprintf(stderr, "tsort: odd number of tokens in input\n");
+            free(nodes);
+            free(edges);
+            free(removed);
             if (fp != stdin) fclose(fp);
             return 1;
         }
         int u = tsort_find_node(nodes, &node_count, tok1);
         int v = tsort_find_node(nodes, &node_count, tok2);
         if (u >= 0 && v >= 0 && u != v) {
-            if (edge_count < (int)(sizeof(edges) / sizeof(edges[0]))) {
+            if (edge_count < MAX_TSORT_NODES * 4) {
                 edges[edge_count].from = u;
                 edges[edge_count].to = v;
                 edge_count++;
@@ -758,7 +804,6 @@ int cmd_tsort(Shell *self, int argc, char **argv) {
     if (fp != stdin) fclose(fp);
 
     /* Kahn's topological sort */
-    bool removed[MAX_TSORT_NODES] = {0};
     int outputted = 0;
 
     while (outputted < node_count) {
@@ -791,6 +836,9 @@ int cmd_tsort(Shell *self, int argc, char **argv) {
         }
     }
 
+    free(nodes);
+    free(edges);
+    free(removed);
     fflush(stdout);
     return 0;
 }
@@ -879,13 +927,19 @@ int cmd_lam(Shell *self, int argc, char **argv) {
     }
 
     bool active = true;
-    char lines[64][NTZSH_MAX_INPUT];
+    char (*lines)[NTZSH_MAX_INPUT] = calloc((size_t)file_count, NTZSH_MAX_INPUT);
+    if (!lines) {
+        for (int i = 0; i < file_count; i++) {
+            if (fps[i] && fps[i] != stdin) fclose(fps[i]);
+        }
+        return 1;
+    }
 
     while (active) {
         active = false;
         for (int i = 0; i < file_count; i++) {
             lines[i][0] = '\0';
-            if (fps[i] && fgets(lines[i], sizeof(lines[i]), fps[i])) {
+            if (fps[i] && fgets(lines[i], NTZSH_MAX_INPUT, fps[i])) {
                 active = true;
                 size_t l = strlen(lines[i]);
                 while (l > 0 && (lines[i][l - 1] == '\r' || lines[i][l - 1] == '\n')) {
@@ -902,6 +956,7 @@ int cmd_lam(Shell *self, int argc, char **argv) {
         printf("\n");
     }
 
+    free(lines);
     for (int i = 0; i < file_count; i++) {
         if (fps[i] && fps[i] != stdin) fclose(fps[i]);
     }
@@ -952,13 +1007,12 @@ int cmd_lockf(Shell *self, int argc, char **argv) {
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
 
-    DWORD flags = LOCKFILE_EXCLUSIVE_LOCK;
-    if (!wait_lock && timeout_sec == 0) flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
 
     ULONGLONG start_t = GetTickCount64();
     bool locked = false;
 
-    while (true) {
+    while (!self || self->running) {
         if (LockFileEx(hFile, flags, 0, 1, 0, &ov)) {
             locked = true;
             break;
@@ -982,12 +1036,12 @@ int cmd_lockf(Shell *self, int argc, char **argv) {
 
     /* Execute the protected command */
     char cmdline[NTZSH_MAX_INPUT * 2] = {0};
+    size_t clen = 0;
     for (int i = arg_idx; i < argc; i++) {
-        if (i > arg_idx) strncat(cmdline, " ", sizeof(cmdline) - strlen(cmdline) - 1);
-        strncat(cmdline, argv[i], sizeof(cmdline) - strlen(cmdline) - 1);
+        if (!bsd_append_shell_arg(cmdline, sizeof(cmdline), &clen, argv[i], i > arg_idx)) break;
     }
 
-    int ret = self->vptr->execute_line(self, cmdline);
+    int ret = (self && self->vptr) ? self->vptr->execute_line(self, cmdline) : 1;
 
     UnlockFile(hFile, 0, 0, 1, 0);
     CloseHandle(hFile);
@@ -1115,7 +1169,9 @@ static void get_shared_fallback_clip_path(char *out_path, size_t max_len) {
     if (len == 0 || len >= sizeof(tmp)) {
         strcpy(tmp, "C:\\Temp\\");
     }
-    snprintf(out_path, max_len, "%sntzsh_shared_clipboard.txt", tmp);
+    const char *user = getenv("USERNAME");
+    if (!user || !*user) user = "default";
+    snprintf(out_path, max_len, "%sntzsh_shared_clipboard_%s.txt", tmp, user);
 }
 
 int cmd_pbcopy(Shell *self, int argc, char **argv) {
@@ -1156,6 +1212,7 @@ int cmd_pbcopy(Shell *self, int argc, char **argv) {
     while ((nread = fread(buf + len, 1, cap - len - 1, stdin)) > 0) {
         len += nread;
         if (cap - len <= 1024) {
+            if (cap > SIZE_MAX / 2) { free(buf); return 1; }
             cap *= 2;
             char *newbuf = (char *)realloc(buf, cap);
             if (!newbuf) {
@@ -1370,19 +1427,25 @@ int cmd_pbpaste(Shell *self, int argc, char **argv) {
 /*                              16. TEST & [ & [[                            */
 /* ========================================================================= */
 
-static bool eval_test_expr(Shell *self, int argc, char **argv, bool is_double_bracket) {
-    (void)self;
-    if (argc <= 1) return false;
+static bool eval_test_range(Shell *self, char **argv, int start, int end, bool is_double_bracket) {
+    if (start > end) return false;
 
-    /* Strip trailing ] or ]] if present */
-    int end = argc - 1;
-    if (is_double_bracket) {
-        if (strcmp(argv[end], "]]") == 0) end--;
-    } else {
-        if (strcmp(argv[end], "]") == 0) end--;
+    /* Handle lowest-precedence logical OR (-o / ||) */
+    for (int i = start + 1; i < end; i++) {
+        if (strcmp(argv[i], "-o") == 0 || (is_double_bracket && strcmp(argv[i], "||") == 0)) {
+            return eval_test_range(self, argv, start, i - 1, is_double_bracket) ||
+                   eval_test_range(self, argv, i + 1, end, is_double_bracket);
+        }
+    }
+    /* Handle logical AND (-a / &&) */
+    for (int i = start + 1; i < end; i++) {
+        if (strcmp(argv[i], "-a") == 0 || (is_double_bracket && strcmp(argv[i], "&&") == 0)) {
+            return eval_test_range(self, argv, start, i - 1, is_double_bracket) &&
+                   eval_test_range(self, argv, i + 1, end, is_double_bracket);
+        }
     }
 
-    int idx = 1;
+    int idx = start;
     bool invert = false;
     if (idx <= end && strcmp(argv[idx], "!") == 0) {
         invert = true;
@@ -1465,9 +1528,7 @@ static bool eval_test_expr(Shell *self, int argc, char **argv, bool is_double_br
         if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) {
             if (is_double_bracket && (strchr(right, '*') || strchr(right, '?'))) {
                 /* Pattern / glob matching */
-                char pat[512];
-                snprintf(pat, sizeof(pat), "%s", right);
-                result = (strstr(left, pat) != NULL || strcmp(left, right) == 0);
+                result = zsh_glob_match_pattern(right, left);
             } else {
                 result = (strcmp(left, right) == 0);
             }
@@ -1529,6 +1590,17 @@ static bool eval_test_expr(Shell *self, int argc, char **argv, bool is_double_br
     }
 
     return invert ? !result : result;
+}
+
+static bool eval_test_expr(Shell *self, int argc, char **argv, bool is_double_bracket) {
+    if (argc <= 1) return false;
+    int end = argc - 1;
+    if (is_double_bracket) {
+        if (strcmp(argv[end], "]]") == 0) end--;
+    } else {
+        if (strcmp(argv[end], "]") == 0) end--;
+    }
+    return eval_test_range(self, argv, 1, end, is_double_bracket);
 }
 
 int cmd_test(Shell *self, int argc, char **argv) {

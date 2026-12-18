@@ -1,3 +1,142 @@
+2026-12-13
+
+Security
+- Hardened src\core\azure.c (builtin_azrest) to detect truncated
+  AZURE_ACCESS_TOKEN environment reads, src\core\prompt.c
+  (shell_format_prompt_str) to check directory boundaries before ~ abbreviation,
+  and src\bsd\bsd_more.c (cmd_whois) to reject CR/LF query injection.
+- Hardened src\bsd\bsd_util.c (cmd_mktemp) with 64-bit QPC/tick/PID xorshift
+  randomization, CREATE_NEW retry loops, path_to_win32 conversion, and suffix
+  preservation; scoped get_shared_fallback_clip_path per user.
+- Hardened src\bsd\bsd_extra.c: rejected %0 out-of-bounds argv access in
+  cmd_apply, prevented self-termination in fuser -k, wiped secret key buffers
+  after sig_read_b64_record, and wiped key material in ed25519_sign
+  (src\bsd\bsd_ed25519.c).
+- Added reparse-point directory skipping to robocopy_sync_dir and snprintf
+  bounds checks in cmd_rsync (src\bsd\bsd_transfer.c) to prevent truncation
+  and false --delete matches.
+- Added CRC32 verification and 64-bit size guards to cmd_unzip, cmd_tar,
+  tar_add_file, and zip_add_file_entry (src\bsd\bsd_archive.c), and size/overflow
+  checks in puff_stored, puff_codes, and gzip_decompress (src\bsd\bsd_compress.c).
+
+Shell, AST, Math, Path & Batch
+- Gated bracketed-paste ANSI escapes (\x1b[?2004h / \x1b[?2004l\x1b[0 q) in
+  src\core\zsh.c to interactive TTY sessions so -c, script, and pipeline runs
+  do not corrupt stdout; added out_p bounds check in shell_execute_line_impl.
+- Fixed dynamic buffer allocation in path_to_win32 and path_to_unix
+  (src\path\path_utils.c) when max_len exceeds MAX_PATH * 2.
+- Fixed parse_assignment depth tracking on div/mod-by-zero in
+  src\math\math_eval.c.
+- Hardened src\ast\ast.c: unsigned char range checks and unclosed '[' literal
+  handling in glob_match, failure propagation and temp cleanup in AST_PIPELINE
+  on redir_apply_crt errors, heredoc-safe parse_pipeline merging, and pending
+  heredoc cleanup in ast_execute_script.
+- Replaced non-thread-safe strtok with strtok_s across src\core\expand.c,
+  src\core\zsh_omz.c, src\core\zle.c, and src\batch\batch_engine.c; added OOM
+  checks in src\core\managers.c (alias_set_impl, history_load_impl) and
+  src\batch\batch_engine.c, plus saved_stdout >= 0 guards before _dup2.
+- Fixed job_mgr_wait_foreground in src\core\job_control.c to scan all
+  NTZSH_MAX_JOBS slots, and zsh_expand_globs_argv in src\core\zsh_omz.c.
+
+BSD Utilities
+- Fixed regex compilation/execution in src\bsd\bsd_regex.c: BRE literal ')'
+  and '|', enlarged Frag outs to 64 with REG_ESPACE checks, REG_EPAREN checks,
+  OP_SAVE_END/OP_END error propagation, and per-position step resets.
+- Fixed grep error propagation, -o zero-length matches, and -- context logic
+  (src\bsd\bsd_grep.c); fixed sed unrecognized commands, incomplete y///, regex
+  error handling, empty-line/zero-length g substitutions, and -i parsing
+  (src\bsd\bsd_sed.c).
+- Fixed awk string literal scanning, left-associative arithmetic precedence,
+  and printf formatting (src\bsd\bsd_awk.c); fixed jq piped filters, safe
+  (long long) casts, strtol index validation, and path_to_win32 normalization
+  (src\bsd\bsd_jq.c).
+- Rewrote cmd_cat with fgetc to preserve NULs/long lines and fixed cmd_tail,
+  cmd_cut, cmd_tr, cmd_sort, cmd_column, cmd_paste, cmd_fold, and cmd_unexpand
+  in src\bsd\bsd_text.c; fixed diff hunk grouping, -N, dir-vs-file, and patch
+  path normalization in src\bsd\bsd_diff.c.
+- Fixed cmd_cksum/run_sha_algo error returns (src\bsd\bsd_hash.c), cmd_uptime,
+  cmd_env isolation, cmd_sleep, cmd_yes/cmd_seq, and cmd_printf -v/modifiers
+  (src\bsd\bsd_sys.c), cmd_hexdump, cmd_base64, and cmd_split (src\bsd\bsd_bin.c),
+  and post-order find -delete, FileTimeToLocalFileTime, and basename/dirname
+  trailing slashes (src\bsd\bsd_file.c).
+- Fixed cmd_ps, cmd_kill/pkill signal validation and -0 probing, cmd_timeout
+  multipliers/overflow, and cmd_top PID comparator/delay clamping
+  (src\bsd\bsd_proc.c); fixed cmd_lockf polling and test -a/-o/&&/||
+  evaluation (src\bsd\bsd_util.c).
+- Fixed cmd_more multi-file quit, cmd_caesar file args, cmd_csplit multi-pattern
+  regexes, cmd_shar line handling, cmd_vmstat loop exit, cmd_od 8-byte types,
+  cmd_col -x, and cmd_dc div-by-zero/casts (src\bsd\bsd_more.c); fixed
+  cmd_shuf, cmd_script, cmd_ncal, and cmd_chop (src\bsd\bsd_extra.c); fixed
+  cmd_truncate, cmd_watch, and cmd_xxd (src\bsd\bsd_ext_tools.c); fixed
+  binary stdout in gzip/unzip/fetch/curl, nc thread/socket shutdown, ping/
+  traceroute, arp -d, sockstat, and dig AAAA/SOA (src\bsd\bsd_net.c).
+
+Verification
+- Passed Release and UBSan builds with 69/69 self-tests in both configurations,
+  360/360 fuzz smoke cases, 4/4 ConPTY ZLE scenarios, and 47 zero-warning
+  clang --analyze targets.
+
+2026-12-12
+
+Adaptive Theme & ZLE
+- Added automatic terminal background detection (NTZSH_THEME=light|dark, OSC 11
+  luminance query on WT_SESSION, and GetConsoleScreenBufferInfo fallback) via
+  shell_detect_light_background() and shell_apply_adaptive_palette() in
+  src\core\prompt.c, src\core\prompt.h, src\core\shell.h, and src\core\zsh.c.
+- Updated prompt tokens in src\core\prompt.c and RPROMPT badges in
+  src\core\zle.c to switch to high-contrast dark RGB colors on light/white
+  backgrounds while preserving the default pastel palette on dark themes.
+- Updated render_syntax_highlighted() in src\core\zle.c to use high-contrast
+  dark RGB colors on light backgrounds for commands, flags, quoted strings,
+  operators, and directory arguments.
+- Fixed Backspace at the end of the line in src\core\zle.c to always call
+  redraw_input_line() so autosuggest ghost text and syntax highlighting clear
+  properly when deleting characters.
+
+Security
+- Fixed cmd_unzip infinite-loop DoS on uint32_t lengths >= 0x80000000 in
+  src\bsd\bsd_archive.c by using _fseeki64, and validated GetFullPathNameA
+  return bounds in cmd_tar.
+- Guarded cmd_apply chunk parsing and loop increment in src\bsd\bsd_extra.c
+  against signed integer overflow and out-of-bounds argv reads.
+- Added snprintf truncation checks and a 64-level recursion depth cap to
+  delete_directory_recursive_depth and robocopy_sync_dir in
+  src\bsd\bsd_transfer.c.
+- Fixed shell command injection in cmd_shar (src\bsd\bsd_more.c) by quoting
+  filenames for POSIX sh and rejecting \r/\n characters.
+- Hardened src\batch\batch_engine.c: shell-quoted for and for /f substitutions
+  routed to execute_line, stripped \r/\n in block substitutions, deep-copied
+  script_argv so shift cannot corrupt caller argv, and capped setlocal
+  env_stack depth at 64.
+- Switched materialize_virtual_posix_file in src\path\path_utils.c to use
+  path_create_temp_file (CREATE_NEW random temp files) instead of predictable
+  %TEMP% filenames.
+- Added exponential heredoc_cap growth and a 16 MiB cap in
+  src\io\redir.h / src\io\redir.c.
+- Added signed integer overflow handling in src\math\math_eval.c (promoting to
+  double on +, -, *, and LLONG_MIN abs()).
+- Hardened src\ast\ast.c: duplicated zsh_array_get_elem values in AST_FOR to
+  prevent use-after-free on in-loop array mutation, heap-allocated scratch
+  buffers in ast_execute, capped parse_pipeline/parse_and_or chain depth at 128,
+  and checked AST_ANON_FUNC argv allocation on OOM.
+- Hardened src\core\zsh_omz.c and src\core\zle.c: fixed zsh_array_set_elem
+  infinite-loop DoS on unique arrays/OOM (capped at 65536), restricted
+  is_safe_autoload_name to [A-Za-z0-9_.-] and invoked compdef functions via
+  shell_execute_argv, and restricted builtin_strftime to UCRT-safe specifiers
+  with manual %s expansion.
+
+Memory Safety
+- Freed entries on the frame_buf OOM cleanup path in cmd_top
+  (src\bsd\bsd_proc.c).
+
+Regression coverage and validation
+- Added test_adaptive_light_dark_prompt in src\core\self_test.c and an
+  interactive Backspace ghost-text clearing check in tests\conpty_zle_test.py.
+- Passed tools\audit.ps1: Release and UBSan builds, 69/69 self-tests in both
+  builds, 360 fuzz smoke cases, 4 ConPTY ZLE scenarios, OMZ integration test,
+  and 47 zero-warning clang --analyze targets.
+- Updated installer\zsh.exe and rebuilt release\ntzsh-5.9-x64-installer.zip.
+
 2026-12-04
 
 Development and hardening infrastructure

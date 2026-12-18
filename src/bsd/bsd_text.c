@@ -64,36 +64,42 @@ int cmd_cat(Shell *self, int argc, char **argv) {
             }
         }
 
-        char line[NTZSH_MAX_INPUT];
-        while (fgets(line, sizeof(line), fp)) {
-            size_t len = strlen(line);
-            bool is_blank = (len == 0 || strcmp(line, "\n") == 0 || strcmp(line, "\r\n") == 0);
-
-            if (squeeze_blank && is_blank && last_was_blank) {
-                continue;
-            }
-            last_was_blank = is_blank;
-
-            if (num_lines) {
-                if (!num_nonblank || !is_blank) {
-                    printf("%6d\t", line_num++);
+        int c;
+        bool at_bol = true;
+        while ((c = fgetc(fp)) != EOF) {
+            if (c == '\r') {
+                int next = fgetc(fp);
+                if (next == '\n') {
+                    c = '\n';
+                } else {
+                    if (next != EOF) ungetc(next, fp);
                 }
             }
-
-            for (size_t i = 0; i < len; i++) {
-                unsigned char c = (unsigned char)line[i];
-                if (c == '\r' && i + 1 < len && line[i + 1] == '\n') continue;
-                if (c == '\n') {
-                    if (show_ends) putchar('$');
-                    putchar('\n');
-                } else if (c == '\t' && show_tabs) {
+            if (at_bol) {
+                bool is_blank = (c == '\n');
+                if (squeeze_blank && is_blank && last_was_blank) {
+                    continue;
+                }
+                last_was_blank = is_blank;
+                if (num_lines && (!num_nonblank || !is_blank)) {
+                    printf("%6d\t", line_num++);
+                }
+                at_bol = false;
+            }
+            if (c == '\n') {
+                if (show_ends) putchar('$');
+                putchar('\n');
+                at_bol = true;
+            } else {
+                unsigned char uc = (unsigned char)c;
+                if (uc == '\t' && show_tabs) {
                     printf("^I");
-                } else if (show_nonprint && (c < 32 || c >= 127) && c != '\t') {
-                    if (c < 32) printf("^%c", c + '@');
-                    else if (c == 127) printf("^?");
-                    else printf("M-^%c", (c & 0x7F) + '@');
+                } else if (show_nonprint && (uc < 32 || uc >= 127) && uc != '\t') {
+                    if (uc < 32) printf("^%c", uc + '@');
+                    else if (uc == 127) printf("^?");
+                    else printf("M-^%c", (uc & 0x7F) + '@');
                 } else {
-                    putchar(c);
+                    putchar(uc);
                 }
             }
         }
@@ -299,7 +305,7 @@ int cmd_tail(Shell *self, int argc, char **argv) {
         char win32_path[MAX_PATH];
         if (!fp) {
             path_to_win32(files[f], win32_path, sizeof(win32_path));
-            fp = fopen(win32_path, "r");
+            fp = fopen(win32_path, (max_bytes >= 0) ? "rb" : "r");
             if (!fp) {
                 fprintf(stderr, "tail: %s: No such file or directory\n", files[f]);
                 continue;
@@ -312,19 +318,38 @@ int cmd_tail(Shell *self, int argc, char **argv) {
         }
 
         char buf[NTZSH_MAX_INPUT];
-        if (max_bytes >= 0 && fp != stdin) {
-            _fseeki64(fp, 0, SEEK_END);
-            long long sz = _ftelli64(fp);
-            long long start_pos = sz > max_bytes ? sz - max_bytes : 0;
-            _fseeki64(fp, start_pos, SEEK_SET);
-            int ch;
-            while ((ch = fgetc(fp)) != EOF) putchar(ch);
+        if (max_bytes >= 0) {
+            if (fp != stdin) {
+                _fseeki64(fp, 0, SEEK_END);
+                long long sz = _ftelli64(fp);
+                long long start_pos = sz > max_bytes ? sz - max_bytes : 0;
+                _fseeki64(fp, start_pos, SEEK_SET);
+                int ch;
+                while ((ch = fgetc(fp)) != EOF) putchar(ch);
+            } else if (max_bytes > 0) {
+                size_t cap = (max_bytes > 16777216LL) ? 16777216U : (size_t)max_bytes;
+                unsigned char *ring = (unsigned char *)malloc(cap);
+                if (!ring) return 1;
+                size_t idx = 0, count = 0;
+                int ch;
+                while ((ch = fgetc(fp)) != EOF) {
+                    ring[idx] = (unsigned char)ch;
+                    idx = (idx + 1) % cap;
+                    if (count < cap) count++;
+                }
+                size_t start = (count < cap) ? 0 : idx;
+                for (size_t i = 0; i < count; i++) {
+                    putchar(ring[(start + i) % cap]);
+                }
+                free(ring);
+            }
+        } else if (max_lines == 0) {
+            /* Print 0 lines */
         } else {
-            (void)max_bytes;
             /* Read lines into circular buffer */
-            int cap = (int)(max_lines > 0 ? max_lines : 10);
-            char **ring = (char **)malloc(cap * sizeof(char *));
-            for (int i = 0; i < cap; i++) ring[i] = NULL;
+            int cap = (max_lines > 0 && max_lines <= 1000000) ? (int)max_lines : (max_lines > 1000000 ? 1000000 : 10);
+            char **ring = (char **)calloc((size_t)cap, sizeof(char *));
+            if (!ring) { if (fp != stdin) fclose(fp); return 1; }
             int count = 0;
             int ring_idx = 0;
 
@@ -411,6 +436,7 @@ int cmd_cut(Shell *self, int argc, char **argv) {
     (void)self;
     char delim = '\t';
     int field_target = 0;
+    bool char_mode = false;
     bool only_delimited = false; /* -s */
 
     char *files[64];
@@ -425,6 +451,7 @@ int cmd_cut(Shell *self, int argc, char **argv) {
             if (arg[2] != '\0') field_target = atoi(arg + 2);
             else if (i + 1 < argc) field_target = atoi(argv[++i]);
         } else if (strncmp(arg, "-c", 2) == 0 || strncmp(arg, "-b", 2) == 0) {
+            char_mode = true;
             if (arg[2] != '\0') field_target = atoi(arg + 2);
             else if (i + 1 < argc) field_target = atoi(argv[++i]);
         } else if (strcmp(arg, "-s") == 0) {
@@ -432,6 +459,11 @@ int cmd_cut(Shell *self, int argc, char **argv) {
         } else {
             if (file_count < 64) files[file_count++] = (char *)arg;
         }
+    }
+
+    if (field_target <= 0) {
+        fprintf(stderr, "cut: you must specify a list of bytes, characters, or fields\n");
+        return 1;
     }
 
     if (file_count == 0) files[file_count++] = "-";
@@ -451,6 +483,19 @@ int cmd_cut(Shell *self, int argc, char **argv) {
             if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
             if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
 
+            if (char_mode) {
+                if ((size_t)field_target <= len) {
+                    putchar(line[field_target - 1]);
+                }
+                putchar('\n');
+                continue;
+            }
+
+            if (delim == '\0') {
+                fprintf(stderr, "cut: delimiter cannot be empty\n");
+                if (fp != stdin) fclose(fp);
+                return 1;
+            }
             char *has_delim = strchr(line, delim);
             if (!has_delim) {
                 if (!only_delimited) printf("%s\n", line);
@@ -521,8 +566,8 @@ int cmd_tr(Shell *self, int argc, char **argv) {
     unsigned char exp_s1[256];
     while (*p && s1_idx < 255) {
         if (p[1] == '-' && p[2] != '\0') {
-            for (unsigned char ch = (unsigned char)p[0]; ch <= (unsigned char)p[2]; ch++) {
-                exp_s1[s1_idx++] = ch;
+            for (int ch = (unsigned char)p[0]; ch <= (unsigned char)p[2] && s1_idx < 255; ch++) {
+                exp_s1[s1_idx++] = (unsigned char)ch;
                 in_set1[ch] = true;
             }
             p += 3;
@@ -540,8 +585,8 @@ int cmd_tr(Shell *self, int argc, char **argv) {
         unsigned char exp_s2[256];
         while (*p && s2_idx < 255) {
             if (p[1] == '-' && p[2] != '\0') {
-                for (unsigned char ch = (unsigned char)p[0]; ch <= (unsigned char)p[2]; ch++) {
-                    exp_s2[s2_idx++] = ch;
+                for (int ch = (unsigned char)p[0]; ch <= (unsigned char)p[2] && s2_idx < 255; ch++) {
+                    exp_s2[s2_idx++] = (unsigned char)ch;
                 }
                 p += 3;
             } else {
@@ -551,12 +596,26 @@ int cmd_tr(Shell *self, int argc, char **argv) {
         }
         exp_s2[s2_idx] = '\0';
 
-        for (size_t i = 0; i < s1_idx; i++) {
-            unsigned char dst = (i < s2_idx) ? exp_s2[i] : exp_s2[s2_idx - 1];
-            map[exp_s1[i]] = dst;
+        if (s2_idx > 0) {
+            if (complement) {
+                size_t k = 0;
+                for (int c = 0; c < 256; c++) {
+                    if (!in_set1[c]) {
+                        unsigned char dst = (k < s2_idx) ? exp_s2[k] : exp_s2[s2_idx - 1];
+                        map[c] = dst;
+                        k++;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < s1_idx; i++) {
+                    unsigned char dst = (i < s2_idx) ? exp_s2[i] : exp_s2[s2_idx - 1];
+                    map[exp_s1[i]] = dst;
+                }
+            }
         }
     }
 
+    int old_mode = _setmode(_fileno(stdin), _O_BINARY);
     int ch;
     int last_out = -1;
     while ((ch = fgetc(stdin)) != EOF) {
@@ -571,6 +630,7 @@ int cmd_tr(Shell *self, int argc, char **argv) {
         putchar(out_c);
         last_out = out_c;
     }
+    if (old_mode != -1) _setmode(_fileno(stdin), old_mode);
 
     fflush(stdout);
     return 0;
@@ -615,7 +675,7 @@ static int sort_compare(const void *a, const void *b) {
     } else if (g_sort_opt->ignore_case) {
         res = _stricmp(sa, sb);
     } else {
-        res = strcmp(sa, sb);
+        res = strcoll(sa, sb);
     }
 
     return g_sort_opt->reverse ? -res : res;
@@ -638,8 +698,13 @@ int cmd_sort(Shell *self, int argc, char **argv) {
                 else if (*c == 'n' || *c == 'g' || *c == 'h') opt.numeric = true;
                 else if (*c == 'f') opt.ignore_case = true;
                 else if (*c == 'u') opt.unique = true;
-                else if (*c == 't' && i + 1 < argc) opt.delim = argv[++i][0];
-                else if (*c == 'k' && i + 1 < argc) opt.key_field = atoi(argv[++i]);
+                else if (*c == 't') {
+                    if (c[1] != '\0') { opt.delim = c[1]; break; }
+                    else if (i + 1 < argc) { opt.delim = argv[++i][0]; break; }
+                } else if (*c == 'k') {
+                    if (c[1] != '\0') { opt.key_field = atoi(c + 1); break; }
+                    else if (i + 1 < argc) { opt.key_field = atoi(argv[++i]); break; }
+                }
             }
         } else {
             if (file_count < 64) files[file_count++] = (char *)arg;
@@ -649,7 +714,8 @@ int cmd_sort(Shell *self, int argc, char **argv) {
     if (file_count == 0) files[file_count++] = "-";
 
     int capacity = 1024;
-    char **lines = (char **)malloc(capacity * sizeof(char *));
+    char **lines = (char **)malloc((size_t)capacity * sizeof(char *));
+    if (!lines) return 1;
     int line_count = 0;
 
     for (int f = 0; f < file_count; f++) {
@@ -668,10 +734,16 @@ int cmd_sort(Shell *self, int argc, char **argv) {
             if (len > 0 && buf[len - 1] == '\r') buf[--len] = '\0';
 
             if (line_count >= capacity) {
-                capacity *= 2;
-                lines = (char **)realloc(lines, capacity * sizeof(char *));
+                if (capacity > INT_MAX / 2) break;
+                int new_cap = capacity * 2;
+                char **grown = (char **)realloc(lines, (size_t)new_cap * sizeof(char *));
+                if (!grown) break;
+                lines = grown;
+                capacity = new_cap;
             }
-            lines[line_count++] = _strdup(buf);
+            char *dup = _strdup(buf);
+            if (!dup) break;
+            lines[line_count++] = dup;
         }
         if (fp != stdin) fclose(fp);
     }
@@ -681,9 +753,14 @@ int cmd_sort(Shell *self, int argc, char **argv) {
     g_sort_opt = NULL;
 
     for (int i = 0; i < line_count; i++) {
-        if (opt.unique && i > 0 && strcmp(lines[i], lines[i - 1]) == 0) {
-            free(lines[i]);
-            continue;
+        if (opt.unique && i > 0) {
+            g_sort_opt = &opt;
+            bool same = (sort_compare(&lines[i], &lines[i - 1]) == 0);
+            g_sort_opt = NULL;
+            if (same) {
+                free(lines[i]);
+                continue;
+            }
         }
         printf("%s\n", lines[i]);
         free(lines[i]);
@@ -811,13 +888,13 @@ int cmd_comm(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    char l1[NTZSH_MAX_INPUT], l2[NTZSH_MAX_INPUT];
+    char l1[NTZSH_MAX_INPUT] = {0}, l2[NTZSH_MAX_INPUT] = {0};
     bool has1 = (fgets(l1, sizeof(l1), fp1) != NULL);
     bool has2 = (fgets(l2, sizeof(l2), fp2) != NULL);
 
     while (has1 || has2) {
-        size_t n1 = strlen(l1); if (n1 > 0 && l1[n1 - 1] == '\n') l1[n1 - 1] = '\0';
-        size_t n2 = strlen(l2); if (n2 > 0 && l2[n2 - 1] == '\n') l2[n2 - 1] = '\0';
+        if (has1) { size_t n1 = strlen(l1); if (n1 > 0 && l1[n1 - 1] == '\n') l1[n1 - 1] = '\0'; }
+        if (has2) { size_t n2 = strlen(l2); if (n2 > 0 && l2[n2 - 1] == '\n') l2[n2 - 1] = '\0'; }
 
         if (has1 && has2) {
             int cmp = strcmp(l1, l2);
@@ -857,7 +934,8 @@ int cmd_column(Shell *self, int argc, char **argv) {
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) delim = argv[++i][0];
     }
 
-    char lines[1024][256];
+    char (*lines)[256] = malloc(1024 * sizeof(*lines));
+    if (!lines) return 1;
     int line_count = 0;
     int col_widths[32] = {0};
 
@@ -866,36 +944,48 @@ int cmd_column(Shell *self, int argc, char **argv) {
         size_t len = strlen(buf);
         if (len > 0 && buf[len - 1] == '\n') buf[--len] = '\0';
         if (len > 0 && buf[len - 1] == '\r') buf[--len] = '\0';
-        strncpy(lines[line_count++], buf, sizeof(lines[0]) - 1);
+        strncpy(lines[line_count], buf, sizeof(lines[0]) - 1);
+        lines[line_count][sizeof(lines[0]) - 1] = '\0';
+        line_count++;
 
         if (table_mode) {
             char tmp[256];
             strcpy(tmp, buf);
-            char *tok = strtok(tmp, delim == ' ' ? " \t" : ",");
+            char sep_str[3];
+            if (delim == ' ') { sep_str[0] = ' '; sep_str[1] = '\t'; sep_str[2] = '\0'; }
+            else { sep_str[0] = delim; sep_str[1] = '\0'; }
+            char *ctx = NULL;
+            char *tok = strtok_s(tmp, sep_str, &ctx);
             int col = 0;
             while (tok && col < 32) {
                 int w = (int)strlen(tok);
                 if (w > col_widths[col]) col_widths[col] = w;
                 col++;
-                tok = strtok(NULL, delim == ' ' ? " \t" : ",");
+                tok = strtok_s(NULL, sep_str, &ctx);
             }
         }
     }
 
+    char sep_str[3];
+    if (delim == ' ') { sep_str[0] = ' '; sep_str[1] = '\t'; sep_str[2] = '\0'; }
+    else { sep_str[0] = delim; sep_str[1] = '\0'; }
     for (int i = 0; i < line_count; i++) {
         if (table_mode) {
-            char *tok = strtok(lines[i], delim == ' ' ? " \t" : ",");
+            char *ctx = NULL;
+            char *tok = strtok_s(lines[i], sep_str, &ctx);
             int col = 0;
             while (tok) {
-                printf("%-*s  ", col_widths[col], tok);
+                int w = (col < 32) ? col_widths[col] : 0;
+                printf("%-*s  ", w, tok);
                 col++;
-                tok = strtok(NULL, delim == ' ' ? " \t" : ",");
+                tok = strtok_s(NULL, sep_str, &ctx);
             }
             printf("\n");
         } else {
             printf("%s\n", lines[i]);
         }
     }
+    free(lines);
     fflush(stdout);
     return 0;
 }
@@ -911,30 +1001,35 @@ int cmd_paste(Shell *self, int argc, char **argv) {
         else if (file_count < 64) files[file_count++] = argv[i];
     }
 
-    if (file_count < 2) return 0;
+    if (file_count < 1) return 0;
     FILE *fps[64];
     for (int i = 0; i < file_count; i++) {
-        fps[i] = fopen(files[i], "r");
+        char wpath[MAX_PATH];
+        path_to_win32(files[i], wpath, sizeof(wpath));
+        fps[i] = (strcmp(files[i], "-") == 0) ? stdin : fopen(wpath, "r");
     }
 
-    bool active = true;
-    while (active) {
-        active = false;
+    while (1) {
+        bool active = false;
+        char row[64][512];
         for (int i = 0; i < file_count; i++) {
-            char line[512] = {0};
-            if (fps[i] && fgets(line, sizeof(line), fps[i])) {
+            row[i][0] = '\0';
+            if (fps[i] && fgets(row[i], sizeof(row[i]), fps[i])) {
                 active = true;
-                size_t len = strlen(line);
-                if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
-                if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
-                printf("%s", line);
+                size_t len = strlen(row[i]);
+                if (len > 0 && row[i][len - 1] == '\n') row[i][--len] = '\0';
+                if (len > 0 && row[i][len - 1] == '\r') row[i][--len] = '\0';
             }
+        }
+        if (!active) break;
+        for (int i = 0; i < file_count; i++) {
+            printf("%s", row[i]);
             if (i < file_count - 1) putchar(delim);
             else putchar('\n');
         }
     }
 
-    for (int i = 0; i < file_count; i++) if (fps[i]) fclose(fps[i]);
+    for (int i = 0; i < file_count; i++) if (fps[i] && fps[i] != stdin) fclose(fps[i]);
     fflush(stdout);
     return 0;
 }
@@ -944,6 +1039,10 @@ int cmd_fold(Shell *self, int argc, char **argv) {
     int width = 80;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) width = atoi(argv[++i]);
+    }
+    if (width <= 0) {
+        fprintf(stderr, "fold: invalid width\n");
+        return 1;
     }
 
     int col = 0;
@@ -990,11 +1089,45 @@ int cmd_expand(Shell *self, int argc, char **argv) {
 
 int cmd_unexpand(Shell *self, int argc, char **argv) {
     (void)self;
-    (void)argc;
-    (void)argv;
-    /* Stream copy */
+    bool all_blanks = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-a") == 0) all_blanks = true;
+    }
+    int col = 0;
+    int pending_spaces = 0;
+    bool leading = true;
     int ch;
-    while ((ch = fgetc(stdin)) != EOF) putchar(ch);
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (ch == ' ' && (leading || all_blanks)) {
+            pending_spaces++;
+            col++;
+            if (col % 8 == 0) {
+                putchar('\t');
+                pending_spaces = 0;
+            }
+        } else {
+            while (pending_spaces > 0) {
+                putchar(' ');
+                pending_spaces--;
+            }
+            if (ch == '\t') {
+                putchar('\t');
+                col = (col + 8) & ~7;
+            } else if (ch == '\n') {
+                putchar('\n');
+                col = 0;
+                leading = true;
+            } else {
+                putchar(ch);
+                col++;
+                leading = false;
+            }
+        }
+    }
+    while (pending_spaces > 0) {
+        putchar(' ');
+        pending_spaces--;
+    }
     fflush(stdout);
     return 0;
 }
@@ -1179,6 +1312,7 @@ static int d2u_process_file(const char *src_path, const char *dst_path, const D2
     }
 
     d2u_convert_stream(fin, fout, opts);
+    bool io_err = (ferror(fin) != 0 || ferror(fout) != 0);
 
     if (has_times) {
         HANDLE hDst = (HANDLE)_get_osfhandle(_fileno(fout));
@@ -1188,7 +1322,11 @@ static int d2u_process_file(const char *src_path, const char *dst_path, const D2
     }
 
     fclose(fin);
-    fclose(fout);
+    if (fclose(fout) != 0) io_err = true;
+    if (io_err) {
+        DeleteFileA(temp_dst);
+        return 1;
+    }
 
     if (!MoveFileExA(temp_dst, win_dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         if (!opts->quiet) fprintf(stderr, "%s: Could not replace %s\n", cmd_name, win_dst);

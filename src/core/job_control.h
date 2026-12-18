@@ -50,7 +50,7 @@ int job_mgr_wait_foreground(JobManager *mgr, HANDLE hProcess, HANDLE hThread, DW
 void job_mgr_update(JobManager *mgr);
 
 /* Notify user of completed/stopped jobs (called before interactive prompt) */
-void job_mgr_notify(JobManager *mgr);
+int job_mgr_notify(JobManager *mgr);
 
 /* Find job by spec: "%1", "1", "%+", "%-", or PID string */
 Job *job_mgr_find(JobManager *mgr, const char *spec);

@@ -453,9 +453,24 @@ int builtin_azimds(Shell *self, int argc, char **argv) {
     char path[512];
     if (get_token) {
         const char *resource = (argc >= 3) ? argv[2] : "https://management.azure.com/";
+        if (strpbrk(resource, "\r\n") != NULL) {
+            fprintf(stderr, "azimds: invalid character in resource\n");
+            return 1;
+        }
+        char enc_res[384];
+        size_t ei = 0;
+        for (const char *rp = resource; *rp && ei + 4 < sizeof(enc_res); rp++) {
+            unsigned char c = (unsigned char)*rp;
+            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                enc_res[ei++] = (char)c;
+            } else {
+                ei += (size_t)snprintf(enc_res + ei, sizeof(enc_res) - ei, "%%%02X", c);
+            }
+        }
+        enc_res[ei] = '\0';
         snprintf(path, sizeof(path),
                  "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=%s",
-                 resource);
+                 enc_res);
     } else {
         snprintf(path, sizeof(path), "/metadata/instance?api-version=2021-02-01");
     }
@@ -478,8 +493,13 @@ int builtin_azrest(Shell *self, int argc, char **argv) {
     const char *body = (argc >= 4) ? argv[3] : NULL;
 
     char token[3072] = {0};
-    if (GetEnvironmentVariableA("AZURE_ACCESS_TOKEN", token, sizeof(token)) == 0 || !token[0]) {
-        fprintf(stderr, "azrest: AZURE_ACCESS_TOKEN environment variable is not set\n");
+    DWORD tok_len = GetEnvironmentVariableA("AZURE_ACCESS_TOKEN", token, sizeof(token));
+    if (tok_len == 0 || tok_len >= sizeof(token) || !token[0]) {
+        fprintf(stderr, "azrest: AZURE_ACCESS_TOKEN environment variable is not set or too long\n");
+        return 1;
+    }
+    if (strpbrk(token, "\r\n") || strpbrk(method, "\r\n") || strpbrk(target, "\r\n")) {
+        fprintf(stderr, "azrest: invalid control characters in request parameters\n");
         return 1;
     }
 

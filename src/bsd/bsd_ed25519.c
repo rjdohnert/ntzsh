@@ -312,6 +312,11 @@ void ed25519_sign(const uint8_t *msg, size_t mlen,
         }
     }
     modL(sig + 32, x);
+    volatile uint8_t *vp;
+    vp = (volatile uint8_t *)d; for (size_t i = 0; i < sizeof(d); i++) vp[i] = 0;
+    vp = (volatile uint8_t *)r; for (size_t i = 0; i < sizeof(r); i++) vp[i] = 0;
+    vp = (volatile uint8_t *)h; for (size_t i = 0; i < sizeof(h); i++) vp[i] = 0;
+    vp = (volatile uint8_t *)x; for (size_t i = 0; i < sizeof(x); i++) vp[i] = 0;
 }
 
 static bool scalar_is_canonical(const uint8_t s[32]) {

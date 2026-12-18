@@ -24,7 +24,7 @@ static int grep_read_line(FILE *fp, char **line, size_t *capacity) {
     int ch;
     while ((ch = fgetc(fp)) != EOF) {
         if (len + 1 >= *capacity) {
-            if (*capacity > SIZE_MAX / 2) return -1;
+            if (*capacity >= 64 * 1024 * 1024) return -1;
             size_t next = *capacity * 2;
             char *grown = (char *)realloc(*line, next);
             if (!grown) return -1;
@@ -80,60 +80,77 @@ typedef struct GrepOptions {
 static bool grep_line_matches(const GrepOptions *opt, regex_t *regs, int reg_count,
                               const char *line, regmatch_t *match_out) {
     if (opt->fixed) {
+        size_t llen = strlen(line);
         for (int p = 0; p < opt->pattern_count; p++) {
             const char *needle = opt->patterns[p];
-            const char *found = NULL;
-            if (opt->ignore_case) {
-                /* Case-insensitive substring search */
-                size_t nlen = strlen(needle);
-                size_t llen = strlen(line);
-                if (nlen <= llen) {
-                    for (size_t i = 0; i <= llen - nlen; i++) {
-                        if (_strnicmp(line + i, needle, nlen) == 0) {
-                            found = line + i;
-                            break;
+            size_t nlen = strlen(needle);
+            const char *search_pos = line;
+            while (search_pos <= line + llen) {
+                const char *found = NULL;
+                if (opt->ignore_case) {
+                    size_t rem = strlen(search_pos);
+                    if (nlen <= rem) {
+                        for (size_t i = 0; i <= rem - nlen; i++) {
+                            if (_strnicmp(search_pos + i, needle, nlen) == 0) {
+                                found = search_pos + i;
+                                break;
+                            }
                         }
                     }
+                } else {
+                    found = strstr(search_pos, needle);
                 }
-            } else {
-                found = strstr(line, needle);
-            }
+                if (!found) break;
 
-            if (found) {
-                if (opt->line_match) {
-                    if (strlen(line) != strlen(needle)) continue;
-                }
-                if (opt->word_match) {
+                bool ok = true;
+                if (opt->line_match && (found != line || llen != nlen)) ok = false;
+                if (ok && opt->word_match) {
                     bool l_ok = (found == line || (!isalnum((unsigned char)*(found - 1)) && *(found - 1) != '_'));
-                    bool r_ok = (!isalnum((unsigned char)*(found + strlen(needle))) && *(found + strlen(needle)) != '_');
-                    if (!l_ok || !r_ok) continue;
+                    bool r_ok = (!isalnum((unsigned char)*(found + nlen)) && *(found + nlen) != '_');
+                    if (!l_ok || !r_ok) ok = false;
                 }
-                if (match_out) {
-                    match_out->rm_so = (int)(found - line);
-                    match_out->rm_eo = match_out->rm_so + (int)strlen(needle);
+                if (ok) {
+                    if (match_out) {
+                        match_out->rm_so = (int)(found - line);
+                        match_out->rm_eo = match_out->rm_so + (int)nlen;
+                    }
+                    return !opt->invert;
                 }
-                return !opt->invert;
+                if (nlen == 0) break;
+                search_pos = found + 1;
             }
         }
         return opt->invert;
     }
 
+    size_t llen = strlen(line);
+    if (llen > (size_t)INT_MAX) return opt->invert;
     for (int r = 0; r < reg_count; r++) {
-        regmatch_t pm;
-        int res = bsd_regexec(&regs[r], line, 1, &pm, 0);
-        if (res == 0) {
-            if (opt->line_match && (pm.rm_so != 0 || pm.rm_eo != (int)strlen(line))) {
-                continue;
-            }
-            if (opt->word_match) {
-                const char *s = line + pm.rm_so;
-                const char *e = line + pm.rm_eo;
+        size_t offset = 0;
+        while (offset <= llen) {
+            regmatch_t pm;
+            int res = bsd_regexec(&regs[r], line + offset, 1, &pm, 0);
+            if (res != 0 || pm.rm_so < 0 || pm.rm_eo < pm.rm_so) break;
+            if ((size_t)pm.rm_eo > llen - offset) break;
+            int abs_so = (int)offset + pm.rm_so;
+            int abs_eo = (int)offset + pm.rm_eo;
+            bool ok = true;
+            if (opt->line_match && (abs_so != 0 || abs_eo != (int)llen)) ok = false;
+            if (ok && opt->word_match) {
+                const char *s = line + abs_so;
+                const char *e = line + abs_eo;
                 bool l_ok = (s == line || (!isalnum((unsigned char)*(s - 1)) && *(s - 1) != '_'));
                 bool r_ok = (*e == '\0' || (!isalnum((unsigned char)*e) && *e != '_'));
-                if (!l_ok || !r_ok) continue;
+                if (!l_ok || !r_ok) ok = false;
             }
-            if (match_out) *match_out = pm;
-            return !opt->invert;
+            if (ok) {
+                if (match_out) {
+                    match_out->rm_so = abs_so;
+                    match_out->rm_eo = abs_eo;
+                }
+                return !opt->invert;
+            }
+            offset = (size_t)abs_so + 1;
         }
     }
     return opt->invert;
@@ -147,6 +164,20 @@ static int grep_stream(FILE *fp, const char *filename, const GrepOptions *opt,
     int match_count = 0;
 
     bool print_fname = (opt->with_filename || (multi_files && !opt->no_filename)) && filename;
+    int bcap = (opt->before_context > 0 && opt->before_context <= 1024 &&
+                !opt->count_only && !opt->quiet && !opt->files_with && !opt->files_without)
+               ? opt->before_context : 0;
+    char **b_lines = bcap ? (char **)calloc((size_t)bcap, sizeof(char *)) : NULL;
+    int *b_nums = bcap ? (int *)calloc((size_t)bcap, sizeof(int)) : NULL;
+    if (bcap > 0 && (!b_lines || !b_nums)) {
+        free(b_lines);
+        free(b_nums);
+        return -1;
+    }
+    int b_count = 0;
+    int b_head = 0;
+    int after_rem = 0;
+    int last_printed_line = 0;
 
     int read_status;
     while ((read_status = grep_read_line(fp, &line, &line_cap)) > 0) {
@@ -163,14 +194,43 @@ static int grep_stream(FILE *fp, const char *filename, const GrepOptions *opt,
 
         if (matched) {
             match_count++;
-            if (opt->quiet) { free(line); return 1; }
+            if (opt->quiet) {
+                for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+                free(b_lines); free(b_nums); free(line); return 1;
+            }
             if (opt->files_with) {
                 printf("%s\n", filename ? filename : "(standard input)");
-                free(line);
+                for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+                free(b_lines); free(b_nums); free(line);
                 return 1;
             }
-            if (opt->files_without) { free(line); return 0; }
+            if (opt->files_without) {
+                for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+                free(b_lines); free(b_nums); free(line); return 0;
+            }
             if (opt->count_only) continue;
+
+            if (bcap > 0 && b_count > 0) {
+                int first_b = (b_head - b_count + bcap) % bcap;
+                if (last_printed_line > 0 && b_nums[first_b] > last_printed_line + 1) {
+                    printf("--\n");
+                }
+                for (int k = 0; k < b_count; k++) {
+                    int bi = (first_b + k) % bcap;
+                    if (b_nums[bi] > last_printed_line && b_lines[bi]) {
+                        if (print_fname) printf("%s-", filename);
+                        if (opt->line_numbers) printf("%d-", b_nums[bi]);
+                        printf("%s\n", b_lines[bi]);
+                        last_printed_line = b_nums[bi];
+                    }
+                    free(b_lines[bi]);
+                    b_lines[bi] = NULL;
+                }
+                b_count = 0;
+            } else if ((bcap > 0 || opt->after_context > 0) &&
+                       last_printed_line > 0 && line_num > last_printed_line + 1) {
+                printf("--\n");
+            }
 
             if (print_fname) {
                 if (opt->color) printf("\x1b[35m%s\x1b[0m:", filename);
@@ -181,15 +241,19 @@ static int grep_stream(FILE *fp, const char *filename, const GrepOptions *opt,
                 else printf("%d:", line_num);
             }
 
-            if (opt->only_matching && match.rm_so >= 0 && match.rm_eo > match.rm_so) {
-                if (opt->color) {
-                    if (printf("\x1b[1;31m%.*s\x1b[0m\n",
-                               match.rm_eo - match.rm_so, line + match.rm_so) < 0) {
-                        free(line); return -1;
+            if (opt->only_matching && match.rm_so >= 0) {
+                if (match.rm_eo > match.rm_so) {
+                    if (opt->color) {
+                        if (printf("\x1b[1;31m%.*s\x1b[0m\n",
+                                   match.rm_eo - match.rm_so, line + match.rm_so) < 0) {
+                            for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+                            free(b_lines); free(b_nums); free(line); return -1;
+                        }
+                    } else if (printf("%.*s\n", match.rm_eo - match.rm_so,
+                                      line + match.rm_so) < 0) {
+                        for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+                        free(b_lines); free(b_nums); free(line); return -1;
                     }
-                } else if (printf("%.*s\n", match.rm_eo - match.rm_so,
-                                  line + match.rm_so) < 0) {
-                    free(line); return -1;
                 }
             } else {
                 if (opt->color && match.rm_so >= 0 && match.rm_eo > match.rm_so && !opt->invert) {
@@ -201,9 +265,28 @@ static int grep_stream(FILE *fp, const char *filename, const GrepOptions *opt,
                     printf("%s\n", line);
                 }
             }
+            last_printed_line = line_num;
+            after_rem = opt->after_context;
+        } else if (!opt->count_only && !opt->quiet && !opt->files_with && !opt->files_without) {
+            if (after_rem > 0) {
+                if (print_fname) printf("%s-", filename);
+                if (opt->line_numbers) printf("%d-", line_num);
+                printf("%s\n", line);
+                last_printed_line = line_num;
+                after_rem--;
+            } else if (bcap > 0) {
+                free(b_lines[b_head]);
+                b_lines[b_head] = _strdup(line);
+                b_nums[b_head] = line_num;
+                b_head = (b_head + 1) % bcap;
+                if (b_count < bcap) b_count++;
+            }
         }
     }
 
+    for (int bi = 0; bi < bcap; bi++) free(b_lines[bi]);
+    free(b_lines);
+    free(b_nums);
     if (read_status < 0) { free(line); return -1; }
     free(line);
 
@@ -237,13 +320,22 @@ static int grep_dir_recursive(const char *dir_path, const GrepOptions *opt, rege
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                total_matched += grep_dir_recursive(sub, opt, regs, reg_count, depth + 1);
+                int sub_res = grep_dir_recursive(sub, opt, regs, reg_count, depth + 1);
+                if (sub_res < 0) {
+                    FindClose(hFind);
+                    return -1;
+                }
+                total_matched += sub_res;
             }
         } else {
             FILE *fp = fopen(sub, "r");
             if (fp) {
                 int result = grep_stream(fp, sub, opt, regs, reg_count, true);
-                if (result < 0 || fclose(fp) != 0) return -1;
+                int c_err = fclose(fp);
+                if (result < 0 || c_err != 0) {
+                    FindClose(hFind);
+                    return -1;
+                }
                 total_matched += result;
             }
         }
@@ -260,8 +352,9 @@ int cmd_grep(Shell *self, int argc, char **argv) {
         return 2;
     }
 
-    GrepOptions opt;
-    memset(&opt, 0, sizeof(opt));
+    GrepOptions *opt_heap = (GrepOptions *)calloc(1, sizeof(GrepOptions));
+    if (!opt_heap) return 2;
+    #define opt (*opt_heap)
     opt.basic = true;
 
     char *files[256];
@@ -364,11 +457,16 @@ int cmd_grep(Shell *self, int argc, char **argv) {
     }
 
     if (opt.pattern_count == 0) {
+        free(opt_heap);
         return 2;
     }
 
     /* Compile regexes if not fixed */
-    regex_t regs[64];
+    regex_t *regs = (regex_t *)calloc(64, sizeof(regex_t));
+    if (!regs) {
+        free(opt_heap);
+        return 2;
+    }
     int reg_count = 0;
     if (!opt.fixed) {
         int cflags = 0;
@@ -382,7 +480,11 @@ int cmd_grep(Shell *self, int argc, char **argv) {
                 fprintf(stderr, "grep: invalid regular expression: %s\n", opt.patterns[p]);
             }
         }
-        if (reg_count == 0) return 2;
+        if (reg_count == 0) {
+            free(regs);
+            free(opt_heap);
+            return 2;
+        }
     }
 
     int any_matched = 0;
@@ -405,8 +507,9 @@ int cmd_grep(Shell *self, int argc, char **argv) {
             DWORD attr = GetFileAttributesA(win32_path);
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
                 if (opt.recursive) {
-                    any_matched += grep_dir_recursive(win32_path, &opt, regs, reg_count, 0);
-                    if (any_matched < 0) io_error = true;
+                    int gm = grep_dir_recursive(win32_path, &opt, regs, reg_count, 0);
+                    if (gm < 0) io_error = true;
+                    else if (gm > 0) any_matched = 1;
                 } else if (!opt.suppress_err) {
                     fprintf(stderr, "grep: %s: Is a directory\n", files[f]);
                 }
@@ -429,7 +532,10 @@ int cmd_grep(Shell *self, int argc, char **argv) {
     if (!opt.fixed) {
         for (int r = 0; r < reg_count; r++) bsd_regfree(&regs[r]);
     }
-
-    if (fflush(stdout) != 0) io_error = true;
-    return io_error ? 2 : ((any_matched > 0) ? 0 : 1);
+    free(regs);
+    int ret_code = io_error ? 2 : ((any_matched > 0) ? 0 : 1);
+    #undef opt
+    free(opt_heap);
+    if (fflush(stdout) != 0) ret_code = 2;
+    return ret_code;
 }

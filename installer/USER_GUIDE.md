@@ -14,7 +14,7 @@ _Copyright (C) 2026, PC/OpenSystems LLC. All rights reserved._
 1. [Introduction & Overview](#1-introduction--overview)
 2. [Getting Started & Installation](#2-getting-started--installation)
    - [Binary Location & PATH Setup](#binary-location--path-setup)
-   - [Configuration & Startup (zsh.ini)](#configuration--startup-zshini)
+   - [Configuration & Startup (zsh.ini, .zprofile, .zshrc, .zlogin, .zlogout)](#configuration--startup-zshini-zprofile-zshrc-zlogin-zlogout)
    - [Windows Terminal & ConHost Integration](#windows-terminal--conhost-integration)
 3. [The Z-Shell Line Editor (ZLE) & Interactive Experience](#3-the-z-shell-line-editor-zle--interactive-experience)
    - [Keymap Modes (Emacs & Vi Mode)](#keymap-modes-emacs--vi-mode)
@@ -109,26 +109,73 @@ To add `ntzsh` to your system `PATH`:
 
    _Output:_ `ntzsh 5.9 (x86_64-pc-windows-msvc)`
 
-### Configuration & Startup (zsh.ini)
+### Configuration & Startup (zsh.ini, .zprofile, .zshrc, .zlogin, .zlogout)
 
-Upon launch, `ntzsh` initializes configuration and history files in the user
-profile directory:
+Upon launch, `ntzsh` initializes configuration, startup scripts, and history
+files in the user profile directory (`%USERPROFILE%`, falling back to `%HOME%`
+or `.\`). Startup and exit files load in the following order:
+
+| File | Purpose | When It Runs |
+| :--- | :--- | :--- |
+| **`zsh.ini`** | Static baseline settings (`[Prompt]`, `[Aliases]`, `[Options]`) using INI key-value syntax. | Always loaded on startup (auto-created on first run if missing). |
+| **`.zprofile`** | Login shell script for one-time environment setup (`export PATH=...`, environment variables, initial commands). | Auto-created on first interactive launch if missing; sourced on interactive/login startup and `-l` / `--login` (skipped with `-f`). |
+| **`.zshrc`** | Interactive shell script for functions, aliases, `setopt`, `zstyle`, `bindkey`, prompt overrides, and Oh-My-Zsh setup. | Auto-created on first interactive launch if missing; sourced on interactive startup and `-i` / `--interactive` (skipped with `-f`). |
+| **`.zlogin`** | Post-`.zshrc` login shell script for login-only commands or messages after interactive setup. | Sourced if present on interactive/login startup and `-l` / `--login` after `.zshrc` (not auto-created; skipped with `-f`). |
+| **`.zlogout`** | Login shell exit script for cleanup tasks or session summaries when a login shell exits. | Sourced if present when a login shell exits (interactive/login or `-l` / `--login`; not auto-created; skipped with `-f`). |
 
 1. **Configuration File (`zsh.ini`):**
    - Located at `%USERPROFILE%\zsh.ini` (e.g. `C:\Users\<username>\zsh.ini`),
      falling back to `%HOME%\zsh.ini` or `.\zsh.ini`.
+   - Provides declarative, fast startup defaults for prompt format/colors,
+     aliases, and core shell options without needing to parse shell script
+     syntax.
    - If `zsh.ini` does not exist on launch, `ntzsh` automatically creates a
-     default template with standard prompt colors, aliases, and shell options.
-   - Uses native Windows INI format with `[Prompt]`, `[Aliases]`, and
-     `[Options]` sections.
+     default template.
 
-2. **Persistent History File (`zsh.history`):**
+2. **Login Profile Script (`.zprofile`):**
+   - Located at `%USERPROFILE%\.zprofile` (or `$ZDOTDIR\.zprofile` if
+     `ZDOTDIR` is set).
+   - Runs **after** `zsh.ini` and **before** `.zshrc` when starting an
+     interactive/login session or passing `-l` / `--login`.
+   - Use `.zprofile` for environment variables and `PATH` additions that
+     should be set once at login before interactive customization runs.
+   - If `.zprofile` does not exist on first interactive launch, `ntzsh`
+     automatically creates a commented starter template.
+
+3. **Interactive Startup Script (`.zshrc`):**
+   - Located at `%USERPROFILE%\.zshrc` (or `$ZDOTDIR\.zshrc` if `ZDOTDIR` is
+     set).
+   - Runs **after** `.zprofile` for interactive sessions or when passing `-i` /
+     `--interactive`.
+   - Use `.zshrc` for interactive behavior that `zsh.ini` cannot express, such
+     as shell functions, `setopt` rules, `zstyle` completions, `bindkey`
+     mappings, dynamic `PROMPT`/`RPROMPT` overrides, and Oh-My-Zsh plugins.
+   - If `.zshrc` does not exist on first interactive launch, `ntzsh`
+     automatically creates a commented starter template.
+
+4. **Login Post-Startup Script (`.zlogin`):**
+   - Located at `%USERPROFILE%\.zlogin` (or `$ZDOTDIR\.zlogin` if `ZDOTDIR` is
+     set).
+   - Runs **after** `.zshrc` when starting an interactive/login session or
+     passing `-l` / `--login`.
+   - Not auto-created if missing.
+
+5. **Login Exit Script (`.zlogout`):**
+   - Located at `%USERPROFILE%\.zlogout` (or `$ZDOTDIR\.zlogout` if
+     `ZDOTDIR` is set).
+   - Runs when a login shell exits normally (`exit`, `Ctrl+D`, or `-l -c`
+     completion). Not auto-created if missing.
+
+6. **Persistent History File (`zsh.history`):**
    - Located at `%USERPROFILE%\zsh.history`.
    - Automatically records interactive command history with UNIX epoch
      timestamps (`: <timestamp>:0;<command>`).
 
 ```bash
-zsh -c "commands"   # Execute command string and exit
+zsh -c "commands"   # Execute command string and exit (skips startup/exit rc files)
+zsh -l -c "cmd"     # Run as a login shell (sources .zprofile, .zlogin, .zlogout)
+zsh -i -c "cmd"     # Run as an interactive shell (sources .zshrc)
+zsh -f              # Skip .zprofile, .zshrc, .zlogin, and .zlogout (--no-rcs)
 zsh script.zsh      # Execute a shell script file and exit
 zsh script.bat      # Execute a Windows batch script via native batch engine
 zsh --wt            # Launch ntzsh inside Windows Terminal
@@ -224,6 +271,10 @@ query or switch between Emacs and Vi keymaps at runtime using `bindkey`.
 - **Cyan**: Command-line flags and options (`-l`, `--help`, `-v`).
 - **Magenta**: Numbers, floating-point literals, and arithmetic operators.
 - **Dim Gray / Underline**: Unclosed quotes and continuation indicators.
+
+`ntzsh` automatically adapts these syntax-highlighting foreground colors to
+high-contrast dark-saturated RGB values when running on a light or white
+terminal background (see [Adaptive Light & Dark Terminal Theme](#adaptive-light--dark-terminal-theme-ntzsh_theme)).
 
 ---
 
@@ -406,6 +457,36 @@ setopt transient
 | `\x1b[36m` | Cyan Foreground          | Hostnames, prompt arrows              |
 | `\x1b[37m` | White Foreground         | General text                          |
 | `\x1b[90m` | Bright Black (Dark Gray) | Autosuggestions, prompt borders       |
+
+---
+
+### Adaptive Light & Dark Terminal Theme (`NTZSH_THEME`)
+
+At startup, `ntzsh` detects whether the terminal uses a dark or light
+background (by querying background luminance via OSC 11 on Windows Terminal
+sessions, with a `GetConsoleScreenBufferInfo` attribute fallback) and selects
+the matching high-contrast palette:
+
+- **Dark backgrounds (default):** Uses the classic pastel prompt palette, bright
+  ANSI syntax highlighting, and muted gray `RPROMPT` badges.
+- **Light / white backgrounds:** Automatically switches default prompt tokens,
+  git/venv/Azure/exit-status badges, `RPROMPT` badges, and real-time
+  command-entry syntax highlighting (commands, flags, quoted strings,
+  operators, and directory arguments) to dark, saturated 24-bit RGB colors for
+  readability.
+
+You can override automatic detection at any time with `NTZSH_THEME`:
+
+```sh
+# Force high-contrast light-background palette
+export NTZSH_THEME=light
+
+# Force dark-background palette
+export NTZSH_THEME=dark
+```
+
+Custom `[Prompt]` RGB values explicitly configured in `zsh.ini` are preserved
+and are not overwritten by the adaptive defaults.
 
 ---
 
@@ -889,6 +970,30 @@ banner "STAGE 1"
 - **`time`**: Measures elapsed real, user, and kernel CPU time of any utility.
 - **`timeout`**: Enforces strict execution deadlines on commands (e.g.
   `timeout 10s ping 8.8.8.8`).
+- **`doas`**: Execute a command with Administrator privileges (via Windows UAC)
+  or as another user, streaming output inline back to the current terminal
+  (using Windows ConPTY for interactive console/TUI applications):
+  - `doas <command> [args...]`: Run `<command>` elevated inline in the current
+    terminal (skips UAC if `zsh.exe` is already running elevated).
+  - `-n`: Non-interactive mode; closes `stdin` in the elevated command (ideal
+    for pipelines and scripts).
+  - `-N`: Launch the elevated command in a new Administrator console window.
+  - `-s`: Launch an elevated interactive shell (or run a command via shell).
+  - `-u <user>`: Run as `<user>` (`user`, `.\user`, or `DOMAIN\user`), prompting
+    for the user's password in-terminal via `CreateProcessWithLogonW`.
+
+  ```zsh
+  # Run a builtin or external command elevated inline
+  doas chmod 600 secret.key
+  doas iris C:\Windows\System32\drivers\etc\hosts
+
+  # Pipe elevated output in the current shell
+  doas -n netstat -ab | grep LISTENING
+
+  # Open a new elevated zsh window or switch users
+  doas -N -s
+  doas -u DOMAIN\admin whoami
+  ```
 
 ---
 
@@ -1771,8 +1876,10 @@ __declspec(dllexport) void ntzsh_module_cleanup(void *shell_ctx) {
 
 ## 10. Configuration Examples (zsh.ini)
 
-`ntzsh 5.9` is configured exclusively via `zsh.ini` located at
-`%USERPROFILE%\zsh.ini`.
+`ntzsh 5.9` uses `zsh.ini` (located at `%USERPROFILE%\zsh.ini`) for baseline
+declarative settings, and optionally sources `%USERPROFILE%\.zprofile`,
+`%USERPROFILE%\.zshrc`, `%USERPROFILE%\.zlogin`, and `%USERPROFILE%\.zlogout`
+for scripted environment, interactive customization, and login/logout hooks.
 
 Below is an exhaustive `zsh.ini` configuration template. This file is
 automatically created in `%USERPROFILE%\zsh.ini` on first run if not already

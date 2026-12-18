@@ -70,13 +70,23 @@ static bool reg_read_impl(RegistryManager *self, const char *path, const char *v
         return false;
     }
 
-    BYTE *data = (BYTE *)malloc(size + 4);
+    if (size > 64u * 1024u * 1024u) {
+        RegCloseKey(hKey);
+        return false;
+    }
+    size_t alloc_sz = (size_t)size + 4;
+    if (alloc_sz < sizeof(unsigned long long)) alloc_sz = sizeof(unsigned long long);
+    BYTE *data = (BYTE *)malloc(alloc_sz);
     if (!data) {
         RegCloseKey(hKey);
         return false;
     }
-    memset(data, 0, size + 4);
-    RegQueryValueExA(hKey, reg_val, NULL, &type, data, &size);
+    memset(data, 0, alloc_sz);
+    if (RegQueryValueExA(hKey, reg_val, NULL, &type, data, &size) != ERROR_SUCCESS) {
+        free(data);
+        RegCloseKey(hKey);
+        return false;
+    }
 
     printf("\x1b[36mValue:\x1b[0m %s\n\x1b[36mType: \x1b[0m", reg_val ? reg_val : "(Default)");
     switch (type) {
@@ -144,6 +154,10 @@ static bool reg_write_impl(RegistryManager *self, const char *path, const char *
         size_t len = strlen(data);
         DWORD byte_count = (DWORD)(len / 2);
         BYTE *bin_buf = (BYTE *)malloc(byte_count ? byte_count : 1);
+        if (!bin_buf) {
+            RegCloseKey(hKey);
+            return false;
+        }
         for (DWORD i = 0; i < byte_count; i++) {
             char hex[3] = { data[i * 2], data[i * 2 + 1], '\0' };
             bin_buf[i] = (BYTE)strtoul(hex, NULL, 16);
@@ -294,8 +308,10 @@ static void alias_set_impl(AliasManager *self, const char *name, const char *rep
 
     for (size_t i = 0; i < self->count; i++) {
         if (strcmp(self->entries[i].name, name) == 0) {
+            char *r_dup = _strdup(cleaned_val);
+            if (!r_dup) return;
             free(self->entries[i].replacement);
-            self->entries[i].replacement = _strdup(cleaned_val);
+            self->entries[i].replacement = r_dup;
             return;
         }
     }
@@ -306,8 +322,11 @@ static void alias_set_impl(AliasManager *self, const char *name, const char *rep
         self->entries = grown;
         self->capacity = new_cap;
     }
-    self->entries[self->count].name = _strdup(name);
-    self->entries[self->count].replacement = _strdup(cleaned_val);
+    char *n_dup = _strdup(name);
+    char *r_dup = _strdup(cleaned_val);
+    if (!n_dup || !r_dup) { free(n_dup); free(r_dup); return; }
+    self->entries[self->count].name = n_dup;
+    self->entries[self->count].replacement = r_dup;
     self->count++;
 }
 
@@ -425,7 +444,9 @@ static void history_add_impl(HistoryManager *self, const char *line) {
         }
         self->count--;
     }
-    self->entries[self->count].line = _strdup(line);
+    char *ldup = _strdup(line);
+    if (!ldup) return;
+    self->entries[self->count].line = ldup;
     self->entries[self->count].timestamp = now;
     self->count++;
 
@@ -518,9 +539,12 @@ static void history_load_impl(HistoryManager *self, const char *path) {
         }
 
         if (history_ensure_cap(self)) {
-            self->entries[self->count].line = _strdup(cmd);
-            self->entries[self->count].timestamp = ts;
-            self->count++;
+            char *ldup = _strdup(cmd);
+            if (ldup) {
+                self->entries[self->count].line = ldup;
+                self->entries[self->count].timestamp = ts;
+                self->count++;
+            }
         }
     }
     fclose(fp);

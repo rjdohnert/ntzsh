@@ -14,6 +14,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <io.h>
+#include <fcntl.h>
 
 #include "bsd_builtins.h"
 #include "../core/shell.h"
@@ -185,9 +187,9 @@ int cmd_nc(Shell *self, int argc, char **argv) {
 
     char send_buf[4096];
     while (true) {
-        size_t n = fread(send_buf, 1, sizeof(send_buf), stdin);
+        int n = _read(_fileno(stdin), send_buf, sizeof(send_buf));
         if (n <= 0) break;
-        int sent = send(sock, send_buf, (int)n, 0);
+        int sent = send(sock, send_buf, n, 0);
         if (sent <= 0) break;
     }
 
@@ -196,8 +198,8 @@ int cmd_nc(Shell *self, int argc, char **argv) {
         WaitForSingleObject(hThread, 3000);
         CloseHandle(hThread);
     }
-
     closesocket(sock);
+
     WSACleanup();
     return 0;
 }
@@ -229,11 +231,16 @@ int cmd_fetch(Shell *self, int argc, char **argv) {
     char default_filename[MAX_PATH];
     if (!out_file && !status_only) {
         const char *last_slash = strrchr(url, '/');
+        const char *last_bslash = strrchr(url, '\\');
+        if (last_bslash && (!last_slash || last_bslash > last_slash)) last_slash = last_bslash;
         if (last_slash && *(last_slash + 1)) {
             strncpy(default_filename, last_slash + 1, sizeof(default_filename) - 1);
             default_filename[sizeof(default_filename) - 1] = '\0';
             char *qmark = strchr(default_filename, '?');
             if (qmark) *qmark = '\0';
+            if (strstr(default_filename, "..") != NULL || strchr(default_filename, ':') != NULL || default_filename[0] == '\0') {
+                strcpy(default_filename, "index.html");
+            }
         } else {
             strcpy(default_filename, "index.html");
         }
@@ -272,9 +279,19 @@ int cmd_fetch(Shell *self, int argc, char **argv) {
         return (status_code >= 200 && status_code < 400) ? 0 : 1;
     }
 
+    if (status_code >= 400) {
+        fprintf(stderr, "fetch: HTTP error %lu\n", status_code);
+        InternetCloseHandle(hUrl);
+        InternetCloseHandle(hInternet);
+        return 1;
+    }
+
     FILE *fp = NULL;
+    int old_stdout_mode = -1;
     if (strcmp(out_file, "-") == 0) {
         fp = stdout;
+        fflush(stdout);
+        old_stdout_mode = _setmode(_fileno(stdout), _O_BINARY);
     } else {
         char win32_out[MAX_PATH];
         path_to_win32(out_file, win32_out, sizeof(win32_out));
@@ -315,6 +332,10 @@ int cmd_fetch(Shell *self, int argc, char **argv) {
         total_received += bytes_read;
     }
     if (fp != stdout && fclose(fp) != 0) transfer_ok = false;
+    if (fp == stdout) {
+        fflush(stdout);
+        if (old_stdout_mode != -1) _setmode(_fileno(stdout), old_stdout_mode);
+    }
     InternetCloseHandle(hUrl);
     InternetCloseHandle(hInternet);
 
@@ -399,8 +420,10 @@ int cmd_ifconfig(Shell *self, int argc, char **argv) {
             snprintf(if_name, sizeof(if_name), "eth%d", if_index);
         }
 
-        char friendly[256];
-        WideCharToMultiByte(CP_UTF8, 0, curr->FriendlyName, -1, friendly, sizeof(friendly), NULL, NULL);
+        char friendly[256] = {0};
+        if (WideCharToMultiByte(CP_UTF8, 0, curr->FriendlyName, -1, friendly, sizeof(friendly) - 1, NULL, NULL) == 0) {
+            friendly[0] = '\0';
+        }
 
         if (target_if) {
             if (_stricmp(target_if, if_name) != 0 &&
@@ -424,8 +447,10 @@ int cmd_ifconfig(Shell *self, int argc, char **argv) {
                if_name, is_up ? "UP,RUNNING" : "DOWN", (unsigned long)curr->Mtu);
 
         /* Description / options */
-        char desc[256];
-        WideCharToMultiByte(CP_UTF8, 0, curr->Description, -1, desc, sizeof(desc), NULL, NULL);
+        char desc[256] = {0};
+        if (WideCharToMultiByte(CP_UTF8, 0, curr->Description, -1, desc, sizeof(desc) - 1, NULL, NULL) == 0) {
+            desc[0] = '\0';
+        }
         if (verbose || desc[0]) {
             printf("\tdescription: %s (%s)\n", friendly, desc);
         }
@@ -447,6 +472,7 @@ int cmd_ifconfig(Shell *self, int argc, char **argv) {
 
                 /* Calculate mask from OnLinkPrefixLength */
                 ULONG prefix = ua->OnLinkPrefixLength;
+                if (prefix > 32) prefix = 32;
                 ULONG mask = (prefix == 0) ? 0 : (~0UL << (32 - prefix));
                 struct in_addr mask_in;
                 mask_in.s_addr = htonl(mask);
@@ -711,7 +737,10 @@ int cmd_ping(Shell *self, int argc, char **argv) {
     }
 
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "ping: Winsock initialization failed\n");
+        return 1;
+    }
 
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -735,14 +764,18 @@ int cmd_ping(Shell *self, int argc, char **argv) {
         return 1;
     }
 
+    if (timeout_ms < 0) timeout_ms = 1000;
+    if (interval_ms < 0) interval_ms = 1000;
     if (packet_size < 0) packet_size = 0;
     if (packet_size > 65500) packet_size = 65500;
 
     char *send_data = (char *)malloc(packet_size ? packet_size : 1);
+    if (!send_data) { IcmpCloseHandle(hIcmp); WSACleanup(); return 1; }
     for (int k = 0; k < packet_size; k++) send_data[k] = (char)('a' + (k % 26));
 
     DWORD reply_size = sizeof(ICMP_ECHO_REPLY) + packet_size + 32;
     char *reply_buf = (char *)malloc(reply_size);
+    if (!reply_buf) { free(send_data); IcmpCloseHandle(hIcmp); WSACleanup(); return 1; }
 
     printf("PING %s (%s): %d data bytes\n", target, ip_str, packet_size);
     fflush(stdout);
@@ -831,8 +864,14 @@ int cmd_traceroute(Shell *self, int argc, char **argv) {
         return 1;
     }
 
+    if (max_ttl < 1) max_ttl = 1;
+    if (max_ttl > 255) max_ttl = 255;
+
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "traceroute: Winsock initialization failed\n");
+        return 1;
+    }
 
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -856,9 +895,11 @@ int cmd_traceroute(Shell *self, int argc, char **argv) {
         return 1;
     }
 
+    if (wait_sec < 0) wait_sec = 1;
     char send_data[32] = "ntzsh traceroute probe";
     DWORD reply_size = sizeof(ICMP_ECHO_REPLY) + sizeof(send_data) + 64;
     char *reply_buf = (char *)malloc(reply_size);
+    if (!reply_buf) { IcmpCloseHandle(hIcmp); WSACleanup(); return 1; }
 
     printf("traceroute to %s (%s), %d hops max, %d byte packets\n",
            target, target_ip_str, max_ttl, (int)sizeof(send_data));
@@ -884,11 +925,13 @@ int cmd_traceroute(Shell *self, int argc, char **argv) {
                     from_addr.s_addr = echo->Address;
                     char from_str[INET_ADDRSTRLEN];
                     inet_ntop(AF_INET, &from_addr, from_str, sizeof(from_str));
+                    bool print_host = (strcmp(last_ip, from_str) != 0);
                     strncpy(last_ip, from_str, sizeof(last_ip) - 1);
+                    last_ip[sizeof(last_ip) - 1] = '\0';
 
                     char display_name[NI_MAXHOST] = {0};
                     const char *display = from_str;
-                    if (!numeric) {
+                    if (!numeric && print_host) {
                         struct sockaddr_in source_addr;
                         memset(&source_addr, 0, sizeof(source_addr));
                         source_addr.sin_family = AF_INET;
@@ -899,7 +942,7 @@ int cmd_traceroute(Shell *self, int argc, char **argv) {
                             display = display_name;
                         }
                     }
-                    printf(" %s  %lu ms", (q == 0) ? display : "", (unsigned long)echo->RoundTripTime);
+                    printf(" %s  %lu ms", print_host ? display : "", (unsigned long)echo->RoundTripTime);
                     if (echo->Address == target_ip) reached_dest = true;
                 } else {
                     printf(" *");
@@ -939,8 +982,25 @@ int cmd_arp(Shell *self, int argc, char **argv) {
     if (delete_host) {
         struct in_addr del_in;
         if (inet_pton(AF_INET, delete_host, &del_in) == 1) {
+            DWORD if_idx = 0;
+            ULONG tbl_sz = 0;
+            if (GetIpNetTable(NULL, &tbl_sz, FALSE) == ERROR_INSUFFICIENT_BUFFER) {
+                PMIB_IPNETTABLE tbl = (PMIB_IPNETTABLE)malloc(tbl_sz);
+                if (tbl) {
+                    if (GetIpNetTable(tbl, &tbl_sz, FALSE) == NO_ERROR) {
+                        for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
+                            if (tbl->table[i].dwAddr == del_in.s_addr) {
+                                if_idx = tbl->table[i].dwIndex;
+                                break;
+                            }
+                        }
+                    }
+                    free(tbl);
+                }
+            }
             MIB_IPNETROW row;
             memset(&row, 0, sizeof(row));
+            row.dwIndex = if_idx;
             row.dwAddr = del_in.s_addr;
             if (DeleteIpNetEntry(&row) == NO_ERROR) {
                 printf("%s deleted\n", delete_host);
@@ -997,7 +1057,6 @@ int cmd_arp(Shell *self, int argc, char **argv) {
 
 int cmd_sockstat(Shell *self, int argc, char **argv) {
     (void)self;
-    bool ipv4_only = false;  /* -4 */
     bool ipv6_only = false;  /* -6 */
     bool connected = false;  /* -c */
     bool listening = false;  /* -l */
@@ -1006,7 +1065,7 @@ int cmd_sockstat(Shell *self, int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "-4") == 0) ipv4_only = true;
+        if (strcmp(arg, "-4") == 0) { /* IPv4 default */ }
         else if (strcmp(arg, "-6") == 0) ipv6_only = true;
         else if (strcmp(arg, "-c") == 0) connected = true;
         else if (strcmp(arg, "-l") == 0) listening = true;
@@ -1045,7 +1104,11 @@ int cmd_sockstat(Shell *self, int argc, char **argv) {
                     in_rem.s_addr = row->dwRemoteAddr;
                     char loc_str[64], rem_str[64];
                     snprintf(loc_str, sizeof(loc_str), "%s:%d", inet_ntoa(in_loc), lport);
-                    snprintf(rem_str, sizeof(rem_str), "%s:%d", is_listen ? "*:*" : inet_ntoa(in_rem), is_listen ? 0 : rport);
+                    if (is_listen) {
+                        snprintf(rem_str, sizeof(rem_str), "*:*");
+                    } else {
+                        snprintf(rem_str, sizeof(rem_str), "%s:%d", inet_ntoa(in_rem), rport);
+                    }
 
                     char proc_name[MAX_PATH] = "System";
                     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, row->dwOwningPid);
@@ -1066,7 +1129,7 @@ int cmd_sockstat(Shell *self, int argc, char **argv) {
     }
 
     /* UDP Table with Process Ownership */
-    if (!ipv4_only && proto_filter && _stricmp(proto_filter, "udp") != 0) {
+    if (proto_filter && _stricmp(proto_filter, "udp") != 0) {
         /* skip udp */
     } else {
         size = 0;
@@ -1174,8 +1237,13 @@ int cmd_dig(Shell *self, int argc, char **argv) {
     IP4_ARRAY srvList;
     PIP4_ARRAY pSrvList = NULL;
     if (server_ip) {
+        struct in_addr srv_in;
+        if (inet_pton(AF_INET, server_ip, &srv_in) != 1) {
+            fprintf(stderr, "dig: invalid server IP: %s\n", server_ip);
+            return 1;
+        }
         srvList.AddrCount = 1;
-        srvList.AddrArray[0] = inet_addr(server_ip);
+        srvList.AddrArray[0] = srv_in.s_addr;
         pSrvList = &srvList;
     }
 
@@ -1198,19 +1266,31 @@ int cmd_dig(Shell *self, int argc, char **argv) {
                 struct in_addr in;
                 in.s_addr = r->Data.A.IpAddress;
                 strncpy(val_str, inet_ntoa(in), sizeof(val_str) - 1);
-            } else if (r->wType == DNS_TYPE_CNAME) {
+            } else if (r->wType == DNS_TYPE_AAAA) {
+                rtype_str = "AAAA";
+                inet_ntop(AF_INET6, &r->Data.AAAA.Ip6Address, val_str, sizeof(val_str));
+            } else if (r->wType == DNS_TYPE_SOA && r->Data.SOA.pNamePrimaryServer && r->Data.SOA.pNameAdministrator) {
+                rtype_str = "SOA";
+                snprintf(val_str, sizeof(val_str), "%s %s %lu %lu %lu %lu %lu",
+                         r->Data.SOA.pNamePrimaryServer, r->Data.SOA.pNameAdministrator,
+                         r->Data.SOA.dwSerialNo, r->Data.SOA.dwRefresh,
+                         r->Data.SOA.dwRetry, r->Data.SOA.dwExpire, r->Data.SOA.dwDefaultTtl);
+            } else if (r->wType == DNS_TYPE_CNAME && r->Data.Cname.pNameHost) {
                 rtype_str = "CNAME";
                 strncpy(val_str, r->Data.Cname.pNameHost, sizeof(val_str) - 1);
-            } else if (r->wType == DNS_TYPE_PTR) {
+                val_str[sizeof(val_str) - 1] = '\0';
+            } else if (r->wType == DNS_TYPE_PTR && r->Data.Ptr.pNameHost) {
                 rtype_str = "PTR";
                 strncpy(val_str, r->Data.Ptr.pNameHost, sizeof(val_str) - 1);
-            } else if (r->wType == DNS_TYPE_MX) {
+                val_str[sizeof(val_str) - 1] = '\0';
+            } else if (r->wType == DNS_TYPE_MX && r->Data.Mx.pNameExchange) {
                 rtype_str = "MX";
                 snprintf(val_str, sizeof(val_str), "%u %s", r->Data.Mx.wPreference, r->Data.Mx.pNameExchange);
-            } else if (r->wType == DNS_TYPE_NS) {
+            } else if (r->wType == DNS_TYPE_NS && r->Data.Ns.pNameHost) {
                 rtype_str = "NS";
                 strncpy(val_str, r->Data.Ns.pNameHost, sizeof(val_str) - 1);
-            } else if (r->wType == DNS_TYPE_TEXT) {
+                val_str[sizeof(val_str) - 1] = '\0';
+            } else if (r->wType == DNS_TYPE_TEXT && r->Data.Txt.dwStringCount > 0 && r->Data.Txt.pStringArray[0]) {
                 rtype_str = "TXT";
                 snprintf(val_str, sizeof(val_str), "\"%s\"", r->Data.Txt.pStringArray[0]);
             }
@@ -1252,20 +1332,49 @@ int cmd_curl(Shell *self, int argc, char **argv) {
     const char *user_agent = "curl/8.4.0 (Windows NTZSH)"; /* -A */
     const char *url = NULL;
 
+    char normalized_url[4096];
+    const char *target_url = NULL;
+
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        if ((strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) && i + 1 < argc) out_file = argv[++i];
-        else if (strcmp(arg, "-s") == 0 || strcmp(arg, "--silent") == 0) silent = true;
-        else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) verbose = true;
-        else if (strcmp(arg, "-I") == 0 || strcmp(arg, "--head") == 0) head_only = true;
-        else if (strcmp(arg, "-L") == 0 || strcmp(arg, "--location") == 0) location = true;
-        else if (strcmp(arg, "-A") == 0 && i + 1 < argc) user_agent = argv[++i];
+        if (strcmp(arg, "--output") == 0 && i + 1 < argc) out_file = argv[++i];
+        else if (strcmp(arg, "--silent") == 0) silent = true;
+        else if (strcmp(arg, "--verbose") == 0) verbose = true;
+        else if (strcmp(arg, "--head") == 0) head_only = true;
+        else if (strcmp(arg, "--location") == 0) location = true;
+        else if (arg[0] == '-' && arg[1] != '-' && arg[1] != '\0') {
+            for (const char *p = arg + 1; *p; p++) {
+                if (*p == 's') silent = true;
+                else if (*p == 'v') verbose = true;
+                else if (*p == 'I') head_only = true;
+                else if (*p == 'L') location = true;
+                else if (*p == 'o') {
+                    if (*(p + 1) != '\0') { out_file = p + 1; break; }
+                    else if (i + 1 < argc) { out_file = argv[++i]; }
+                } else if (*p == 'A') {
+                    if (*(p + 1) != '\0') { user_agent = p + 1; break; }
+                    else if (i + 1 < argc) { user_agent = argv[++i]; }
+                }
+            }
+        }
         else if (arg[0] != '-') url = arg;
     }
 
     if (!url) {
         fprintf(stderr, "curl: try 'curl --help' for more information\n");
         return 2;
+    }
+
+    /* Default to http:// when no scheme is specified, matching standard curl */
+    if (strstr(url, "://") == NULL) {
+        int n = snprintf(normalized_url, sizeof(normalized_url), "http://%s", url);
+        if (n < 0 || (size_t)n >= sizeof(normalized_url)) {
+            fprintf(stderr, "curl: (3) URL too long\n");
+            return 3;
+        }
+        target_url = normalized_url;
+    } else {
+        target_url = url;
     }
 
     HINTERNET hInternet = InternetOpenA(user_agent, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
@@ -1275,17 +1384,43 @@ int cmd_curl(Shell *self, int argc, char **argv) {
     }
 
     if (verbose) {
-        fprintf(stderr, "* Connected to %s\n", url);
-        fprintf(stderr, "> GET %s HTTP/1.1\n> User-Agent: %s\n> Accept: */*\n>\n", url, user_agent);
+        fprintf(stderr, "* Connected to %s\n", target_url);
+        fprintf(stderr, "> GET %s HTTP/1.1\n> User-Agent: %s\n> Accept: */*\n>\n", target_url, user_agent);
     }
 
     DWORD request_flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
     if (!location) request_flags |= INTERNET_FLAG_NO_AUTO_REDIRECT;
-    HINTERNET hUrl = InternetOpenUrlA(hInternet, url, NULL, 0, request_flags, 0);
+    HINTERNET hUrl = InternetOpenUrlA(hInternet, target_url, NULL, 0, request_flags, 0);
     if (!hUrl) {
-        fprintf(stderr, "curl: (6) Could not resolve host: %s\n", url);
+        DWORD err = GetLastError();
+        int exit_code = 1;
+        if (err == ERROR_INTERNET_NAME_NOT_RESOLVED) {
+            fprintf(stderr, "curl: (6) Could not resolve host: %s\n", url);
+            exit_code = 6;
+        } else if (err == ERROR_INTERNET_CANNOT_CONNECT) {
+            fprintf(stderr, "curl: (7) Failed to connect to %s\n", target_url);
+            exit_code = 7;
+        } else if (err == ERROR_INTERNET_TIMEOUT) {
+            fprintf(stderr, "curl: (28) Operation timed out: %s\n", target_url);
+            exit_code = 28;
+        } else if (err == ERROR_INTERNET_INVALID_URL) {
+            fprintf(stderr, "curl: (3) URL using bad/illegal format: %s\n", url);
+            exit_code = 3;
+        } else if (err == ERROR_INTERNET_UNRECOGNIZED_SCHEME) {
+            fprintf(stderr, "curl: (1) Unsupported protocol: %s\n", target_url);
+            exit_code = 1;
+        } else if (err == ERROR_INTERNET_INVALID_CA ||
+                   err == ERROR_INTERNET_SEC_CERT_DATE_INVALID ||
+                   err == ERROR_INTERNET_SEC_CERT_CN_INVALID ||
+                   err == ERROR_INTERNET_SEC_CERT_ERRORS ||
+                   err == ERROR_INTERNET_SEC_CERT_REVOKED) {
+            fprintf(stderr, "curl: (60) SSL certificate problem (%lu): %s\n", err, target_url);
+            exit_code = 60;
+        } else {
+            fprintf(stderr, "curl: (%lu) Failed to open URL: %s\n", err, target_url);
+        }
         InternetCloseHandle(hInternet);
-        return 6;
+        return exit_code;
     }
 
     DWORD status_code = 0;
@@ -1311,6 +1446,7 @@ int cmd_curl(Shell *self, int argc, char **argv) {
     }
 
     FILE *fp = stdout;
+    int old_stdout_mode = -1;
     if (out_file && strcmp(out_file, "-") != 0) {
         char win32_out[MAX_PATH];
         path_to_win32(out_file, win32_out, sizeof(win32_out));
@@ -1321,15 +1457,34 @@ int cmd_curl(Shell *self, int argc, char **argv) {
             InternetCloseHandle(hInternet);
             return 23;
         }
+    } else {
+        fflush(stdout);
+        old_stdout_mode = _setmode(_fileno(stdout), _O_BINARY);
     }
 
     char buffer[8192];
     DWORD bytes_read = 0;
-    while (InternetReadFile(hUrl, buffer, sizeof(buffer), &bytes_read) && bytes_read > 0) {
-        fwrite(buffer, 1, bytes_read, fp);
+    bool read_ok = true;
+    for (;;) {
+        bytes_read = 0;
+        if (!InternetReadFile(hUrl, buffer, sizeof(buffer), &bytes_read)) {
+            read_ok = false;
+            break;
+        }
+        if (bytes_read == 0) break;
+        if (fwrite(buffer, 1, bytes_read, fp) != bytes_read) {
+            read_ok = false;
+            break;
+        }
+        if (fp == stdout) fflush(fp);
     }
 
-    if (fp != stdout) fclose(fp);
+    if (fp != stdout) {
+        if (fclose(fp) != 0) read_ok = false;
+    } else {
+        fflush(stdout);
+        if (old_stdout_mode != -1) _setmode(_fileno(stdout), old_stdout_mode);
+    }
     InternetCloseHandle(hUrl);
     InternetCloseHandle(hInternet);
 
@@ -1338,5 +1493,9 @@ int cmd_curl(Shell *self, int argc, char **argv) {
     }
 
     fflush(stdout);
+    if (!read_ok) {
+        fprintf(stderr, "curl: (56) Failure in receiving network data\n");
+        return 56;
+    }
     return 0;
 }

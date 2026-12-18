@@ -222,8 +222,10 @@ int cmd_uptime(Shell *self, int argc, char **argv) {
 
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
-    char cur_time[16];
-    strftime(cur_time, sizeof(cur_time), "%H:%M:%S", tm_info);
+    char cur_time[16] = "00:00:00";
+    if (tm_info) {
+        strftime(cur_time, sizeof(cur_time), "%H:%M:%S", tm_info);
+    }
 
     printf(" %s up %lu days, %2lu:%02lu, 1 user, load averages: 0.12 0.08 0.05\n",
            cur_time, days, hours, mins);
@@ -251,26 +253,107 @@ int cmd_env(Shell *self, int argc, char **argv) {
     int idx = 1;
     bool ignore_env = false;
     if (strcmp(argv[idx], "-i") == 0) { ignore_env = true; idx++; }
-    (void)ignore_env;
+
+    bool has_assign = (idx < argc && strchr(argv[idx], '=') != NULL);
+    char *saved_env = NULL;
+    if (ignore_env || has_assign) {
+        LPCH raw = GetEnvironmentStringsA();
+        if (raw) {
+            size_t total = 0;
+            const char *p = raw;
+            while (*p) {
+                size_t l = strlen(p) + 1;
+                total += l;
+                p += l;
+            }
+            total++;
+            saved_env = (char *)malloc(total);
+            if (saved_env) memcpy(saved_env, raw, total);
+            FreeEnvironmentStringsA(raw);
+            if (ignore_env && saved_env) {
+                const char *sp = saved_env;
+                while (*sp) {
+                    const char *eq = strchr(sp, '=');
+                    if (eq && eq > sp) {
+                        char vname[256];
+                        size_t vlen = (size_t)(eq - sp);
+                        if (vlen >= sizeof(vname)) vlen = sizeof(vname) - 1;
+                        memcpy(vname, sp, vlen);
+                        vname[vlen] = '\0';
+                        SetEnvironmentVariableA(vname, NULL);
+                    }
+                    sp += strlen(sp) + 1;
+                }
+            }
+        }
+    }
 
     while (idx < argc && strchr(argv[idx], '=') != NULL) {
         char copy[256];
         strncpy(copy, argv[idx], sizeof(copy) - 1);
+        copy[sizeof(copy) - 1] = '\0';
         char *eq = strchr(copy, '=');
-        *eq = '\0';
-        SetEnvironmentVariableA(copy, eq + 1);
+        if (eq) {
+            *eq = '\0';
+            SetEnvironmentVariableA(copy, eq + 1);
+        }
         idx++;
     }
 
+    int ret = 0;
     if (idx < argc) {
         char cmdline[NTZSH_MAX_INPUT] = {0};
+        size_t clen = 0;
         for (int i = idx; i < argc; i++) {
-            strncat(cmdline, argv[i], sizeof(cmdline) - strlen(cmdline) - 1);
-            if (i < argc - 1) strncat(cmdline, " ", sizeof(cmdline) - strlen(cmdline) - 1);
+            if (!bsd_append_shell_arg(cmdline, sizeof(cmdline), &clen, argv[i], i > idx)) break;
         }
-        return self->vptr->execute_line(self, cmdline);
+        ret = self->vptr->execute_line(self, cmdline);
+    } else {
+        LPCH cur = GetEnvironmentStringsA();
+        if (cur) {
+            const char *p = cur;
+            while (*p) {
+                if (p[0] != '=') printf("%s\n", p);
+                p += strlen(p) + 1;
+            }
+            FreeEnvironmentStringsA(cur);
+        }
     }
-    return 0;
+
+    if (saved_env) {
+        LPCH cur = GetEnvironmentStringsA();
+        if (cur) {
+            const char *p = cur;
+            while (*p) {
+                const char *eq = strchr(p, '=');
+                if (eq && eq > p) {
+                    char vname[256];
+                    size_t vlen = (size_t)(eq - p);
+                    if (vlen >= sizeof(vname)) vlen = sizeof(vname) - 1;
+                    memcpy(vname, p, vlen);
+                    vname[vlen] = '\0';
+                    SetEnvironmentVariableA(vname, NULL);
+                }
+                p += strlen(p) + 1;
+            }
+            FreeEnvironmentStringsA(cur);
+        }
+        const char *sp = saved_env;
+        while (*sp) {
+            const char *eq = strchr(sp, '=');
+            if (eq && eq > sp) {
+                char vname[256];
+                size_t vlen = (size_t)(eq - sp);
+                if (vlen >= sizeof(vname)) vlen = sizeof(vname) - 1;
+                memcpy(vname, sp, vlen);
+                vname[vlen] = '\0';
+                SetEnvironmentVariableA(vname, eq + 1);
+            }
+            sp += strlen(sp) + 1;
+        }
+        free(saved_env);
+    }
+    return ret;
 }
 
 int cmd_printenv(Shell *self, int argc, char **argv) {
@@ -384,14 +467,20 @@ int cmd_sleep(Shell *self, int argc, char **argv) {
         else if (unit == 'h') sec *= 3600.0;
         else if (unit == 'd') sec *= 86400.0;
     }
-    DWORD ms = (DWORD)(sec * 1000.0);
-    Sleep(ms);
+    if (sec < 0.0 || !isfinite(sec)) sec = 0.0;
+    double total_ms = sec * 1000.0;
+    unsigned long long ms = (total_ms >= (double)ULLONG_MAX) ? ULLONG_MAX : (unsigned long long)total_ms;
+    while (ms > 0 && (!self || self->running)) {
+        DWORD chunk = (ms > 50ULL) ? 50U : (DWORD)ms;
+        Sleep(chunk);
+        ms -= chunk;
+    }
     return 0;
 }
 
 int cmd_yes(Shell *self, int argc, char **argv) {
     const char *msg = (argc > 1) ? argv[1] : "y";
-    while (self->running) {
+    while (!self || self->running) {
         printf("%s\n", msg);
     }
     return 0;
@@ -420,8 +509,10 @@ int cmd_seq(Shell *self, int argc, char **argv) {
 
     int idx = 1;
     while (idx < argc && argv[idx][0] == '-') {
-        if (strcmp(argv[idx], "-s") == 0 && idx + 1 < argc) sep = argv[++idx];
-        idx++;
+        if (strcmp(argv[idx], "-s") == 0 && idx + 1 < argc) { sep = argv[++idx]; idx++; }
+        else if (strcmp(argv[idx], "--") == 0) { idx++; break; }
+        else if (isdigit((unsigned char)argv[idx][1]) || argv[idx][1] == '.') break;
+        else idx++;
     }
 
     int remaining = argc - idx;
@@ -436,14 +527,17 @@ int cmd_seq(Shell *self, int argc, char **argv) {
         last = strtod(argv[idx + 2], NULL);
     }
 
-    if (step == 0.0) return 1;
+    if (!isfinite(first) || !isfinite(step) || !isfinite(last) || step == 0.0) return 1;
 
     bool first_iter = true;
-    for (double i = first; (step > 0 ? (i <= last) : (i >= last)); i += step) {
+    for (double i = first; (step > 0 ? (i <= last) : (i >= last)) && (!self || self->running); ) {
         if (!first_iter) printf("%s", sep);
         if (floor(i) == i) printf("%.0f", i);
         else printf("%g", i);
         first_iter = false;
+        double next_i = i + step;
+        if (next_i == i) break;
+        i = next_i;
     }
     printf("\n");
     fflush(stdout);
@@ -454,7 +548,11 @@ int cmd_printf(Shell *self, int argc, char **argv) {
     if (argc < 2) return 0;
     const char *dest_var = NULL;
     int fmt_idx = 1;
-    if (strcmp(argv[1], "-v") == 0 && argc >= 4) {
+    if (strcmp(argv[1], "-v") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "printf: -v requires a variable name and format\n");
+            return 1;
+        }
         dest_var = argv[2];
         fmt_idx = 3;
     }
@@ -475,19 +573,47 @@ int cmd_printf(Shell *self, int argc, char **argv) {
             else chunk[0] = *p;
             chunk[1] = '\0';
             p++;
+        } else if (*p == '%' && *(p + 1) == '%') {
+            chunk[0] = '%';
+            chunk[1] = '\0';
+            p += 2;
         } else if (*p == '%' && *(p + 1)) {
             char spec[32];
             int sp = 0;
+            bool bad_spec = false;
             spec[sp++] = *p++;
-            while (*p && !isalpha((unsigned char)*p) && sp < 30) spec[sp++] = *p++;
+            while (*p && !isalpha((unsigned char)*p) && sp < 28) {
+                if (*p == '*' || *p == '$') bad_spec = true;
+                spec[sp++] = *p++;
+            }
+            while (*p == 'l' || *p == 'h' || *p == 'z') p++;
+            if (!*p) break;
             char conv = *p++;
-            spec[sp++] = conv;
-            spec[sp] = '\0';
-
-            const char *val = (arg_idx < argc) ? argv[arg_idx++] : "";
-            if (conv == 's') snprintf(chunk, sizeof(chunk), spec, val);
-            else if (conv == 'd' || conv == 'i') snprintf(chunk, sizeof(chunk), spec, _strtoi64(val, NULL, 10));
-            else if (conv == 'f' || conv == 'g') snprintf(chunk, sizeof(chunk), spec, strtod(val, NULL));
+            if (conv == 'n' || bad_spec) {
+                chunk[0] = '\0';
+            } else if (conv == 'd' || conv == 'i') {
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                const char *val = (arg_idx < argc) ? argv[arg_idx++] : "";
+                snprintf(chunk, sizeof(chunk), spec, _strtoi64(val, NULL, 10));
+            } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+                spec[sp++] = 'l';
+                spec[sp++] = 'l';
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                const char *val = (arg_idx < argc) ? argv[arg_idx++] : "";
+                snprintf(chunk, sizeof(chunk), spec, _strtoui64(val, NULL, 10));
+            } else {
+                spec[sp++] = conv;
+                spec[sp] = '\0';
+                const char *val = (arg_idx < argc) ? argv[arg_idx++] : "";
+                if (conv == 's') snprintf(chunk, sizeof(chunk), spec, val);
+                else if (conv == 'c') snprintf(chunk, sizeof(chunk), spec, (int)(unsigned char)val[0]);
+                else if (conv == 'f' || conv == 'g' || conv == 'e' || conv == 'E') snprintf(chunk, sizeof(chunk), spec, strtod(val, NULL));
+                else chunk[0] = '\0';
+            }
         } else {
             chunk[0] = *p++;
             chunk[1] = '\0';
@@ -516,14 +642,18 @@ int cmd_cal(Shell *self, int argc, char **argv) {
     (void)self;
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
-    int month = tm->tm_mon + 1;
-    int year = tm->tm_year + 1900;
+    int month = tm ? (tm->tm_mon + 1) : 1;
+    int year = tm ? (tm->tm_year + 1900) : 2026;
 
     if (argc == 2) {
         year = atoi(argv[1]);
     } else if (argc >= 3) {
         month = atoi(argv[1]);
         year = atoi(argv[2]);
+    }
+    if (month < 1 || month > 12) {
+        fprintf(stderr, "cal: month %d not in range 1..12\n", month);
+        return 1;
     }
 
     static const char *month_names[] = {
@@ -570,7 +700,7 @@ static const char *g_bsd_cmds[] = {
     "touch", "stat", "file", "ls", "ln", "readlink", "du", "df",
     "chmod", "chown", "chgrp", "sync", "md5", "md5sum", "sha1",
     "sha1sum", "sha256", "sha256sum", "cksum", "uname", "id",
-    "whoami", "uptime", "env", "printenv", "sleep", "yes", "true",
+    "whoami", "doas", "uptime", "env", "printenv", "sleep", "yes", "true",
     "false", "seq", "printf", "cal", "free",
     "hexdump", "hd", "strings", "base64", "b64encode", "b64decode",
     "split", "cmp", "ps", "top", "kill", "killall", "pkill", "pgrep",
@@ -587,7 +717,7 @@ static const char *g_bsd_cmds[] = {
     "diff", "patch", "truncate", "tree", "watch", "chflags", "nice", "renice", "xxd", "shred",
     "robocopy", "xcopy", "rsync", "tar", "zip", "unzip",
     "gzip", "gunzip", "zcat",
-    "jq",
+    "jq", "cp", "mv", "rm", "date", "tty", "logname", "pathchk", "getconf", "expr", "dd",
     "test", "[", "[[",
     "zmodload",
     NULL
@@ -657,6 +787,7 @@ int dispatch_bsd_builtin(Shell *self, int argc, char **argv) {
     if (_stricmp(cmd, "uname") == 0)      return cmd_uname(self, argc, argv);
     if (_stricmp(cmd, "id") == 0)         return cmd_id(self, argc, argv);
     if (_stricmp(cmd, "whoami") == 0)     return cmd_whoami(self, argc, argv);
+    if (_stricmp(cmd, "doas") == 0)       return cmd_doas(self, argc, argv);
     if (_stricmp(cmd, "uptime") == 0)     return cmd_uptime(self, argc, argv);
     if (_stricmp(cmd, "env") == 0)        return cmd_env(self, argc, argv);
     if (_stricmp(cmd, "printenv") == 0)   return cmd_printenv(self, argc, argv);
@@ -781,6 +912,16 @@ int dispatch_bsd_builtin(Shell *self, int argc, char **argv) {
     if (_stricmp(cmd, "gunzip") == 0)    return cmd_gunzip(self, argc, argv);
     if (_stricmp(cmd, "zcat") == 0)      return cmd_zcat(self, argc, argv);
     if (_stricmp(cmd, "jq") == 0)        return cmd_jq(self, argc, argv);
+    if (_stricmp(cmd, "cp") == 0)        return cmd_cp(self, argc, argv);
+    if (_stricmp(cmd, "mv") == 0)        return cmd_mv(self, argc, argv);
+    if (_stricmp(cmd, "rm") == 0)        return cmd_rm(self, argc, argv);
+    if (_stricmp(cmd, "date") == 0)      return cmd_date(self, argc, argv);
+    if (_stricmp(cmd, "tty") == 0)       return cmd_tty(self, argc, argv);
+    if (_stricmp(cmd, "logname") == 0)   return cmd_logname(self, argc, argv);
+    if (_stricmp(cmd, "pathchk") == 0)   return cmd_pathchk(self, argc, argv);
+    if (_stricmp(cmd, "getconf") == 0)   return cmd_getconf(self, argc, argv);
+    if (_stricmp(cmd, "expr") == 0)      return cmd_expr(self, argc, argv);
+    if (_stricmp(cmd, "dd") == 0)        return cmd_dd(self, argc, argv);
 
     if (_stricmp(cmd, "test") == 0)      return cmd_test(self, argc, argv);
     if (strcmp(cmd, "[") == 0)           return cmd_bracket(self, argc, argv);

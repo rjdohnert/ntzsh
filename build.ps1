@@ -3,12 +3,13 @@
 
 param(
     [string]$OutFile = "bin/zsh.exe",
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$Sanitize
 )
 
 $ErrorActionPreference = "Stop"
 
-$objDir = "bin/.obj"
+$objDir = if ($Sanitize) { "bin/.obj_ubsan" } else { "bin/.obj" }
 if ($Clean -and (Test-Path $objDir)) {
     Remove-Item -Recurse -Force $objDir
 }
@@ -48,7 +49,12 @@ if (Get-Command "clang.exe" -ErrorAction SilentlyContinue) {
 
 $sources = Get-Content "sources.txt" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }
 
-$cflags = @("-Wall", "-Wextra", "-Wno-unused-parameter", "-O2", "-Isrc")
+$cflags = @("-Wall", "-Wextra", "-Wno-unused-parameter", "-Isrc")
+if ($Sanitize) {
+    $cflags += @("-O1", "-g", "-fsanitize=undefined", "-fsanitize-trap=undefined", "-fno-omit-frame-pointer")
+} else {
+    $cflags += "-O2"
+}
 $ldflags = @(
     "-ladvapi32", "-luser32", "-lpsapi", "-lrstrtmgr",
     "-lws2_32", "-lwininet", "-liphlpapi", "-ldnsapi", "-lshell32",

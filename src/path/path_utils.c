@@ -76,13 +76,19 @@ static bool materialize_virtual_posix_file(const char *in_path, char *out_path, 
     }
 
     char tdir[MAX_PATH];
-    if (GetTempPathA(sizeof(tdir), tdir) == 0) return false;
-    char vpath[MAX_PATH];
-    snprintf(vpath, sizeof(vpath), "%s\\ntzsh_v_%lu_%s.txt", tdir, (unsigned long)GetCurrentProcessId(), tag);
-    FILE *vf = fopen(vpath, "wb");
-    if (vf) {
-        fwrite(body, 1, strlen(body), vf);
-        fclose(vf);
+    DWORD tlen = GetTempPathA(sizeof(tdir), tdir);
+    if (tlen == 0 || tlen >= sizeof(tdir)) return false;
+    char target_hint[MAX_PATH];
+    int hn = snprintf(target_hint, sizeof(target_hint), "%s\\ntzsh_v_%s.txt", tdir, tag);
+    if (hn < 0 || hn >= (int)sizeof(target_hint)) return false;
+    char vpath[MAX_PATH] = {0};
+    FILE *vf = path_create_temp_file(target_hint, vpath, sizeof(vpath), "wb");
+    if (!vf) return false;
+    size_t blen = strlen(body);
+    size_t written = fwrite(body, 1, blen, vf);
+    if (fclose(vf) != 0 || written != blen) {
+        DeleteFileA(vpath);
+        return false;
     }
     strncpy(out_path, vpath, max_len - 1);
     out_path[max_len - 1] = '\0';
@@ -96,16 +102,23 @@ void path_to_win32(const char *in_path, char *out_path, size_t max_len) {
         return;
     }
 
-    char temp[MAX_PATH * 2];
+    size_t temp_cap = (max_len > MAX_PATH * 2) ? max_len : (MAX_PATH * 2);
+    char stack_temp[MAX_PATH * 2];
+    char *heap_temp = (temp_cap > sizeof(stack_temp)) ? (char *)malloc(temp_cap) : NULL;
+    char *temp = heap_temp ? heap_temp : stack_temp;
+    if (!heap_temp && temp_cap > sizeof(stack_temp)) temp_cap = sizeof(stack_temp);
     const char *src = in_path;
     char *dst = temp;
-    char *end = temp + sizeof(temp) - 1;
+    char *end = temp + temp_cap - 1;
 
     /* Handle home directory expansion */
     if (src[0] == '~' && (src[1] == '/' || src[1] == '\\' || src[1] == '\0')) {
-        char home[MAX_PATH];
-        if (GetEnvironmentVariableA("USERPROFILE", home, sizeof(home)) == 0 &&
-            GetEnvironmentVariableA("HOME", home, sizeof(home)) == 0) {
+        char home[MAX_PATH] = {0};
+        DWORD hret = GetEnvironmentVariableA("USERPROFILE", home, sizeof(home));
+        if (hret == 0 || hret >= sizeof(home)) {
+            hret = GetEnvironmentVariableA("HOME", home, sizeof(home));
+        }
+        if (hret == 0 || hret >= sizeof(home)) {
             strcpy(home, ".");
         }
         size_t hlen = strlen(home);
@@ -151,15 +164,20 @@ void path_to_win32(const char *in_path, char *out_path, size_t max_len) {
 
     strncpy(out_path, temp, max_len - 1);
     out_path[max_len - 1] = '\0';
+    free(heap_temp);
 }
 
 void path_to_unix(const char *in_path, char *out_path, size_t max_len) {
     if (!in_path || !out_path || max_len == 0) return;
 
-    char temp[MAX_PATH * 2];
+    size_t temp_cap = (max_len > MAX_PATH * 2) ? max_len : (MAX_PATH * 2);
+    char stack_temp[MAX_PATH * 2];
+    char *heap_temp = (temp_cap > sizeof(stack_temp)) ? (char *)malloc(temp_cap) : NULL;
+    char *temp = heap_temp ? heap_temp : stack_temp;
+    if (!heap_temp && temp_cap > sizeof(stack_temp)) temp_cap = sizeof(stack_temp);
     const char *src = in_path;
     char *dst = temp;
-    char *end = temp + sizeof(temp) - 1;
+    char *end = temp + temp_cap - 1;
 
     /* If drive letter: C:\ -> /c/ */
     if (isalpha((unsigned char)src[0]) && src[1] == ':') {
@@ -185,6 +203,7 @@ void path_to_unix(const char *in_path, char *out_path, size_t max_len) {
 
     strncpy(out_path, temp, max_len - 1);
     out_path[max_len - 1] = '\0';
+    free(heap_temp);
 }
 
 void path_normalize(const char *in_path, char *out_path, size_t max_len) {
@@ -207,9 +226,12 @@ bool path_has_unix_slash(const char *path) {
 }
 
 void path_get_config(const char *filename, char *out_path, size_t max_len) {
-    char userprofile[MAX_PATH];
-    if (GetEnvironmentVariableA("USERPROFILE", userprofile, sizeof(userprofile)) > 0 ||
-        GetEnvironmentVariableA("HOME", userprofile, sizeof(userprofile)) > 0) {
+    char userprofile[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableA("USERPROFILE", userprofile, sizeof(userprofile));
+    if (n == 0 || n >= sizeof(userprofile)) {
+        n = GetEnvironmentVariableA("HOME", userprofile, sizeof(userprofile));
+    }
+    if (n > 0 && n < sizeof(userprofile)) {
         snprintf(out_path, max_len, "%s\\%s", userprofile, filename);
         return;
     }
@@ -315,4 +337,39 @@ bool path_to_win32_w(const char *in_path, wchar_t *wide_out, size_t wide_cap) {
     char win32_utf8[MAX_PATH];
     path_to_win32(in_path, win32_utf8, sizeof(win32_utf8));
     return path_utf8_to_wide(win32_utf8, wide_out, wide_cap) > 0;
+}
+
+bool path_to_win32_long_w(const char *in_path, wchar_t *wide_out, size_t wide_cap) {
+    if (!in_path || !wide_out || wide_cap == 0) return false;
+    char *win32_utf8 = (char *)malloc(4096);
+    wchar_t *tmp_w = (wchar_t *)malloc(4096 * sizeof(wchar_t));
+    if (!win32_utf8 || !tmp_w) {
+        free(win32_utf8);
+        free(tmp_w);
+        return false;
+    }
+    path_to_win32(in_path, win32_utf8, 4096);
+    bool ok = path_utf8_to_wide(win32_utf8, tmp_w, 4096) > 0;
+    if (ok) {
+        size_t wlen = wcslen(tmp_w);
+        if (wlen >= MAX_PATH && wcsncmp(tmp_w, L"\\\\?\\", 4) != 0) {
+            if (tmp_w[0] == L'\\' && tmp_w[1] == L'\\') {
+                int n = _snwprintf(wide_out, wide_cap, L"\\\\?\\UNC\\%ls", tmp_w + 2);
+                ok = (n > 0 && (size_t)n < wide_cap);
+            } else if (iswalpha(tmp_w[0]) && tmp_w[1] == L':') {
+                int n = _snwprintf(wide_out, wide_cap, L"\\\\?\\%ls", tmp_w);
+                ok = (n > 0 && (size_t)n < wide_cap);
+            } else {
+                if (wlen < wide_cap) wcscpy(wide_out, tmp_w);
+                else ok = false;
+            }
+        } else if (wlen < wide_cap) {
+            wcscpy(wide_out, tmp_w);
+        } else {
+            ok = false;
+        }
+    }
+    free(win32_utf8);
+    free(tmp_w);
+    return ok;
 }

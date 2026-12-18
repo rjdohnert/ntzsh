@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include "bsd_builtins.h"
+#include "bsd_regex.h"
 #include "../core/shell.h"
 #include "../path/path_utils.h"
 
@@ -26,7 +27,7 @@
 /*                              1. MORE / LESS                               */
 /* ========================================================================= */
 
-static void more_page_stream(FILE *fp, int lines_per_page, bool squeeze_blank, bool exit_at_eof) {
+static bool more_page_stream(FILE *fp, int lines_per_page, bool squeeze_blank, bool exit_at_eof) {
     char line[4096];
     int line_count = 0;
     bool last_blank = false;
@@ -47,7 +48,7 @@ static void more_page_stream(FILE *fp, int lines_per_page, bool squeeze_blank, b
             fflush(stdout);
 
             if (ch == 'q' || ch == 'Q' || ch == 3) {
-                break;
+                return false;
             } else if (ch == '\r' || ch == '\n') {
                 line_count = lines_per_page - 2;
             } else {
@@ -58,6 +59,7 @@ static void more_page_stream(FILE *fp, int lines_per_page, bool squeeze_blank, b
     if (!exit_at_eof) {
         fflush(stdout);
     }
+    return true;
 }
 
 int cmd_more(Shell *self, int argc, char **argv) {
@@ -92,13 +94,16 @@ int cmd_more(Shell *self, int argc, char **argv) {
         more_page_stream(stdin, lines_per_page, squeeze_blank, exit_at_eof);
     } else {
         for (int i = file_idx; i < argc; i++) {
-            FILE *fp = fopen(argv[i], "r");
+            char win32_path[MAX_PATH];
+            path_to_win32(argv[i], win32_path, sizeof(win32_path));
+            FILE *fp = fopen(win32_path, "r");
             if (!fp) {
                 fprintf(stderr, "more: cannot open %s\n", argv[i]);
                 continue;
             }
-            more_page_stream(fp, lines_per_page, squeeze_blank, exit_at_eof);
+            bool cont = more_page_stream(fp, lines_per_page, squeeze_blank, exit_at_eof);
             fclose(fp);
+            if (!cont) break;
         }
     }
 
@@ -113,6 +118,7 @@ int cmd_more(Shell *self, int argc, char **argv) {
 int cmd_caesar(Shell *self, int argc, char **argv) {
     (void)self;
     int rot = 13; /* default ROT13 */
+    int file_idx = 1;
 
     if (argc > 1) {
         if (strcmp(argv[1], "-help") == 0 || strcmp(argv[1], "--help") == 0) {
@@ -121,24 +127,42 @@ int cmd_caesar(Shell *self, int argc, char **argv) {
         }
         if (isdigit((unsigned char)argv[1][0]) || (argv[1][0] == '-' && isdigit((unsigned char)argv[1][1]))) {
             rot = atoi(argv[1]);
+            file_idx = 2;
         }
     }
 
     rot = (rot % 26 + 26) % 26;
 
-    int ch;
-    while ((ch = getchar()) != EOF) {
-        if (ch >= 'a' && ch <= 'z') {
-            putchar('a' + (ch - 'a' + rot) % 26);
-        } else if (ch >= 'A' && ch <= 'Z') {
-            putchar('A' + (ch - 'A' + rot) % 26);
-        } else {
-            putchar(ch);
+    int rc = 0;
+    if (file_idx >= argc) {
+        int ch;
+        while ((ch = getchar()) != EOF) {
+            if (ch >= 'a' && ch <= 'z') putchar('a' + (ch - 'a' + rot) % 26);
+            else if (ch >= 'A' && ch <= 'Z') putchar('A' + (ch - 'A' + rot) % 26);
+            else putchar(ch);
+        }
+    } else {
+        for (int i = file_idx; i < argc; i++) {
+            char win32_path[MAX_PATH];
+            path_to_win32(argv[i], win32_path, sizeof(win32_path));
+            FILE *fp = (strcmp(argv[i], "-") == 0) ? stdin : fopen(win32_path, "r");
+            if (!fp) {
+                fprintf(stderr, "caesar: cannot open %s\n", argv[i]);
+                rc = 1;
+                continue;
+            }
+            int ch;
+            while ((ch = fgetc(fp)) != EOF) {
+                if (ch >= 'a' && ch <= 'z') putchar('a' + (ch - 'a' + rot) % 26);
+                else if (ch >= 'A' && ch <= 'Z') putchar('A' + (ch - 'A' + rot) % 26);
+                else putchar(ch);
+            }
+            if (fp != stdin) fclose(fp);
         }
     }
 
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 /* ========================================================================= */
@@ -166,6 +190,10 @@ int cmd_whois(Shell *self, int argc, char **argv) {
 
     if (!query) {
         fprintf(stderr, "whois: no query specified\n");
+        return 1;
+    }
+    if (strchr(query, '\r') || strchr(query, '\n')) {
+        fprintf(stderr, "whois: invalid characters in query\n");
         return 1;
     }
 
@@ -286,7 +314,7 @@ int cmd_host(Shell *self, int argc, char **argv) {
             printf("%s is an alias for %s\n", pRec->pName, pRec->Data.CNAME.pNameHost);
         } else if (pRec->wType == DNS_TYPE_NS) {
             printf("%s name server %s\n", pRec->pName, pRec->Data.NS.pNameHost);
-        } else if (pRec->wType == DNS_TYPE_TEXT) {
+        } else if (pRec->wType == DNS_TYPE_TEXT && pRec->Data.TXT.dwStringCount > 0 && pRec->Data.TXT.pStringArray[0]) {
             printf("%s descriptive text \"%s\"\n", pRec->pName, pRec->Data.TXT.pStringArray[0]);
         }
     }
@@ -337,22 +365,29 @@ int cmd_csplit(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    const char *pat = argv[pattern_idx];
+    int cur_pat = pattern_idx;
     char clean_pat[256];
-    if (pat[0] == '/' || pat[0] == '%') {
-        size_t plen = strlen(pat);
-        if (plen > 2 && pat[plen - 1] == pat[0]) {
-            size_t copylen = plen - 2;
-            if (copylen >= sizeof(clean_pat)) copylen = sizeof(clean_pat) - 1;
-            strncpy(clean_pat, pat + 1, copylen);
-            clean_pat[copylen] = '\0';
+    regex_t rx;
+    bool have_rx = false;
+    if (cur_pat < argc) {
+        const char *pat = argv[cur_pat];
+        if (pat[0] == '/' || pat[0] == '%') {
+            size_t plen = strlen(pat);
+            if (plen > 2 && pat[plen - 1] == pat[0]) {
+                size_t copylen = plen - 2;
+                if (copylen >= sizeof(clean_pat)) copylen = sizeof(clean_pat) - 1;
+                memcpy(clean_pat, pat + 1, copylen);
+                clean_pat[copylen] = '\0';
+            } else {
+                strncpy(clean_pat, pat + 1, sizeof(clean_pat) - 1);
+                clean_pat[sizeof(clean_pat) - 1] = '\0';
+            }
         } else {
-            strncpy(clean_pat, pat + 1, sizeof(clean_pat) - 1);
+            strncpy(clean_pat, pat, sizeof(clean_pat) - 1);
             clean_pat[sizeof(clean_pat) - 1] = '\0';
         }
-    } else {
-        strncpy(clean_pat, pat, sizeof(clean_pat) - 1);
-        clean_pat[sizeof(clean_pat) - 1] = '\0';
+        if (have_rx) bsd_regfree(&rx);
+        have_rx = (clean_pat[0] != '\0' && bsd_regcomp(&rx, clean_pat, REG_EXTENDED) == 0);
     }
 
     int file_num = 0;
@@ -361,6 +396,7 @@ int cmd_csplit(Shell *self, int argc, char **argv) {
 
     FILE *out = fopen(out_name, "w");
     if (!out) {
+        if (have_rx) bsd_regfree(&rx);
         fclose(in);
         return 1;
     }
@@ -368,19 +404,49 @@ int cmd_csplit(Shell *self, int argc, char **argv) {
     long cur_bytes = 0;
     char line[4096];
     while (fgets(line, sizeof(line), in)) {
-        if (strstr(line, clean_pat) != NULL && cur_bytes > 0) {
-            fclose(out);
-            if (!quiet) printf("%ld\n", cur_bytes);
-            cur_bytes = 0;
-            snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, digits, file_num++);
-            out = fopen(out_name, "w");
-            if (!out) break;
+        if (cur_pat < argc && cur_bytes > 0) {
+            bool matched = have_rx ? (bsd_regexec(&rx, line, 0, NULL, 0) == 0) : (strstr(line, clean_pat) != NULL);
+            if (matched) {
+                fclose(out);
+                if (!quiet) printf("%ld\n", cur_bytes);
+                cur_bytes = 0;
+                snprintf(out_name, sizeof(out_name), "%s%0*d", prefix, digits, file_num++);
+                out = fopen(out_name, "w");
+                if (!out) break;
+                cur_pat++;
+                if (cur_pat < argc) goto auto_pat_next;
+            }
         }
+        goto write_line;
+        auto_pat_next:
+        {
+            const char *pat = argv[cur_pat];
+            if (pat[0] == '/' || pat[0] == '%') {
+                size_t plen = strlen(pat);
+                if (plen > 2 && pat[plen - 1] == pat[0]) {
+                    size_t copylen = plen - 2;
+                    if (copylen >= sizeof(clean_pat)) copylen = sizeof(clean_pat) - 1;
+                    memcpy(clean_pat, pat + 1, copylen);
+                    clean_pat[copylen] = '\0';
+                } else {
+                    strncpy(clean_pat, pat + 1, sizeof(clean_pat) - 1);
+                    clean_pat[sizeof(clean_pat) - 1] = '\0';
+                }
+            } else {
+                strncpy(clean_pat, pat, sizeof(clean_pat) - 1);
+                clean_pat[sizeof(clean_pat) - 1] = '\0';
+            }
+            if (have_rx) bsd_regfree(&rx);
+            have_rx = (clean_pat[0] != '\0' && bsd_regcomp(&rx, clean_pat, REG_EXTENDED) == 0);
+        }
+        write_line:
+        ;
         size_t len = strlen(line);
         cur_bytes += (long)len;
         fputs(line, out);
     }
 
+    if (have_rx) bsd_regfree(&rx);
     if (out) {
         fclose(out);
         if (!quiet) printf("%ld\n", cur_bytes);
@@ -394,6 +460,15 @@ int cmd_csplit(Shell *self, int argc, char **argv) {
 /*                              6. SHAR                                      */
 /* ========================================================================= */
 
+static void shar_print_quoted(const char *s) {
+    putchar('\'');
+    for (; *s; s++) {
+        if (*s == '\'') fputs("'\\''", stdout);
+        else if ((unsigned char)*s >= 0x20 && *s != 0x7f) putchar(*s);
+    }
+    putchar('\'');
+}
+
 int cmd_shar(Shell *self, int argc, char **argv) {
     (void)self;
     if (argc < 2) {
@@ -404,18 +479,33 @@ int cmd_shar(Shell *self, int argc, char **argv) {
     printf("#!/bin/sh\n# This is a shell archive. Unpack with: sh archive.shar\n\n");
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-') continue;
+        if (strchr(argv[i], '\n') || strchr(argv[i], '\r')) {
+            fprintf(stderr, "shar: unsafe filename rejected\n");
+            continue;
+        }
         FILE *fp = fopen(argv[i], "rb");
         if (!fp) {
             fprintf(stderr, "shar: cannot open %s\n", argv[i]);
             continue;
         }
 
-        printf("echo extracting %s\n", argv[i]);
-        printf("sed 's/^X//' << 'SHAR_EOF' > %s\n", argv[i]);
+        fputs("echo extracting ", stdout);
+        shar_print_quoted(argv[i]);
+        putchar('\n');
+        fputs("sed 's/^X//' << 'SHAR_EOF' > ", stdout);
+        shar_print_quoted(argv[i]);
+        putchar('\n');
         char line[4096];
+        bool at_bol = true;
+        bool need_nl = false;
         while (fgets(line, sizeof(line), fp)) {
-            printf("X%s", line);
+            if (at_bol) putchar('X');
+            fputs(line, stdout);
+            size_t llen = strlen(line);
+            at_bol = (llen > 0 && line[llen - 1] == '\n');
+            need_nl = !at_bol;
         }
+        if (need_nl) putchar('\n');
         printf("SHAR_EOF\n");
         fclose(fp);
     }
@@ -576,13 +666,14 @@ int cmd_vmstat(Shell *self, int argc, char **argv) {
     (void)self;
     int wait_sec = 0;
     int count_rep = 1;
+    bool has_count = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) wait_sec = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) count_rep = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { count_rep = atoi(argv[++i]); has_count = true; }
         else if (isdigit((unsigned char)argv[i][0])) {
             if (wait_sec == 0) wait_sec = atoi(argv[i]);
-            else count_rep = atoi(argv[i]);
+            else { count_rep = atoi(argv[i]); has_count = true; }
         }
     }
 
@@ -590,7 +681,7 @@ int cmd_vmstat(Shell *self, int argc, char **argv) {
     printf(" r b w     avm    fre   flt  re  pi  po  fr  sr wd0 fd0   in   sy   cs us sy id\n");
 
     int reps = 0;
-    while (reps < count_rep || wait_sec > 0) {
+    while (!self || self->running) {
         MEMORYSTATUSEX mem;
         mem.dwLength = sizeof(mem);
         GlobalMemoryStatusEx(&mem);
@@ -605,9 +696,11 @@ int cmd_vmstat(Shell *self, int argc, char **argv) {
                avm_mb, fre_mb, load / 4, idle);
         fflush(stdout);
         reps++;
-        if (count_rep > 1 && reps >= count_rep) break;
-        if (wait_sec > 0) Sleep(wait_sec * 1000);
-        else break;
+        if (has_count && reps >= count_rep) break;
+        if (!has_count && wait_sec <= 0) break;
+        if (wait_sec > 0) {
+            for (int ms = 0; ms < wait_sec * 1000 && (!self || self->running); ms += 50) Sleep(50);
+        } else break;
     }
 
     fflush(stdout);
@@ -638,8 +731,10 @@ int cmd_od(Shell *self, int argc, char **argv) {
             max_bytes = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
             const char *t = argv[++i];
-            type_fmt = t[0];
-            if (t[1] >= '1' && t[1] <= '8') type_size = t[1] - '0';
+            if (t[0] != '\0') {
+                type_fmt = t[0];
+                if (t[1] >= '1' && t[1] <= '8') type_size = t[1] - '0';
+            }
         } else if (strcmp(argv[i], "-b") == 0) {
             type_fmt = 'o'; type_size = 1;
         } else if (strcmp(argv[i], "-c") == 0) {
@@ -666,8 +761,13 @@ int cmd_od(Shell *self, int argc, char **argv) {
         }
     }
 
+    size_t offset = 0;
     if (skip_bytes > 0) {
-        fseek(fp, skip_bytes, SEEK_SET);
+        if (fp != stdin && fseek(fp, skip_bytes, SEEK_SET) == 0) {
+            offset = (size_t)skip_bytes;
+        } else {
+            for (int s = 0; s < skip_bytes && fgetc(fp) != EOF; s++) offset++;
+        }
     }
 
     unsigned char buf[16];
@@ -675,7 +775,6 @@ int cmd_od(Shell *self, int argc, char **argv) {
     size_t previous_len = 0;
     bool have_previous = false;
     bool suppressing_duplicates = false;
-    size_t offset = skip_bytes;
     size_t total_read = 0;
 
     while (1) {
@@ -728,6 +827,12 @@ int cmd_od(Shell *self, int argc, char **argv) {
                     memcpy(&val, buf + j, (n - j >= 4) ? 4 : (n - j));
                     printf(" %08x", val);
                 }
+            } else if (type_size == 8) {
+                for (size_t j = 0; j < n; j += 8) {
+                    unsigned long long val = 0;
+                    memcpy(&val, buf + j, (n - j >= 8) ? 8 : (n - j));
+                    printf(" %016llx", val);
+                }
             } else { /* 2 bytes */
                 for (size_t j = 0; j < n; j += 2) {
                     unsigned short val = 0;
@@ -744,6 +849,12 @@ int cmd_od(Shell *self, int argc, char **argv) {
                     memcpy(&val, buf + j, (n - j >= 4) ? 4 : (n - j));
                     printf(" %10u", val);
                 }
+            } else if (type_size == 8) {
+                for (size_t j = 0; j < n; j += 8) {
+                    unsigned long long val = 0;
+                    memcpy(&val, buf + j, (n - j >= 8) ? 8 : (n - j));
+                    printf(" %20llu", val);
+                }
             } else {
                 for (size_t j = 0; j < n; j += 2) {
                     unsigned short val = 0;
@@ -754,6 +865,18 @@ int cmd_od(Shell *self, int argc, char **argv) {
         } else { /* octal */
             if (type_size == 1) {
                 for (size_t j = 0; j < n; j++) printf(" %03o", buf[j]);
+            } else if (type_size == 4) {
+                for (size_t j = 0; j < n; j += 4) {
+                    unsigned int val = 0;
+                    memcpy(&val, buf + j, (n - j >= 4) ? 4 : (n - j));
+                    printf(" %011o", val);
+                }
+            } else if (type_size == 8) {
+                for (size_t j = 0; j < n; j += 8) {
+                    unsigned long long val = 0;
+                    memcpy(&val, buf + j, (n - j >= 8) ? 8 : (n - j));
+                    printf(" %022llo", val);
+                }
             } else {
                 for (size_t j = 0; j < n; j += 2) {
                     unsigned short val = 0;
@@ -790,7 +913,7 @@ int cmd_pr(Shell *self, int argc, char **argv) {
     bool number_lines = false; /* -n */
     bool no_header = false;    /* -t */
     const char *header_title = NULL; /* -h */
-    int file_start = 1;
+    int file_start = argc;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) page_len = atoi(argv[++i]);
@@ -926,18 +1049,10 @@ int cmd_col(Shell *self, int argc, char **argv) {
         if (no_tabs) {
             int column = 0;
             for (const char *p = out; *p; p++) {
-                if (*p == ' ') {
-                    int run = 1;
-                    while (p[run] == ' ') run++;
+                if (*p == '\t') {
                     int tab_width = 8 - (column % 8);
-                    if (run >= tab_width) {
-                        fputc('\t', stdout);
-                        column += tab_width;
-                        p += tab_width - 1;
-                    } else {
-                        fputc(' ', stdout);
-                        column++;
-                    }
+                    for (int s = 0; s < tab_width; s++) fputc(' ', stdout);
+                    column += tab_width;
                 } else {
                     fputc(*p, stdout);
                     column++;
@@ -1005,7 +1120,7 @@ static void print_factors(unsigned long long n) {
         printf(" 3");
         n /= 3;
     }
-    for (unsigned long long d = 5; d * d <= n; d += 6) {
+    for (unsigned long long d = 5; d <= n / d; d += 6) {
         while (n % d == 0) {
             printf(" %llu", d);
             n /= d;
@@ -1052,7 +1167,7 @@ static bool is_prime_ull(unsigned long long n) {
     if (n < 2) return false;
     if (n == 2 || n == 3) return true;
     if (n % 2 == 0 || n % 3 == 0) return false;
-    for (unsigned long long d = 5; d * d <= n; d += 6) {
+    for (unsigned long long d = 5; d <= n / d; d += 6) {
         if (n % d == 0 || n % (d + 2) == 0) return false;
     }
     return true;
@@ -1146,7 +1261,10 @@ static void dc_eval_string(const char *s) {
             bool ok1, ok2;
             double b = dc_pop(&ok1);
             double a = dc_pop(&ok2);
-            if (ok1 && ok2) dc_push(fmod(a, b));
+            if (ok1 && ok2) {
+                if (b != 0) dc_push(fmod(a, b));
+                else { fprintf(stderr, "dc: divide by zero\n"); dc_push(0); }
+            }
             p++;
         } else if (*p == '^') {
             bool ok1, ok2;
@@ -1157,8 +1275,11 @@ static void dc_eval_string(const char *s) {
         } else if (*p == 'p') {
             if (g_dc_sp > 0) {
                 double top = g_dc_stack[g_dc_sp - 1];
-                if (top == (long long)top) printf("%lld\n", (long long)top);
-                else printf("%g\n", top);
+                if (isfinite(top) && top >= -9e18 && top <= 9e18 && floor(top) == top) {
+                    printf("%lld\n", (long long)top);
+                } else {
+                    printf("%g\n", top);
+                }
             } else {
                 fprintf(stderr, "dc: stack empty\n");
             }
@@ -1167,15 +1288,21 @@ static void dc_eval_string(const char *s) {
             bool ok;
             double v = dc_pop(&ok);
             if (ok) {
-                if (v == (long long)v) printf("%lld", (long long)v);
-                else printf("%g", v);
+                if (isfinite(v) && v >= -9e18 && v <= 9e18 && floor(v) == v) {
+                    printf("%lld", (long long)v);
+                } else {
+                    printf("%g", v);
+                }
             }
             p++;
         } else if (*p == 'f') {
             for (int i = g_dc_sp - 1; i >= 0; i--) {
                 double v = g_dc_stack[i];
-                if (v == (long long)v) printf("%lld\n", (long long)v);
-                else printf("%g\n", v);
+                if (isfinite(v) && v >= -9e18 && v <= 9e18 && floor(v) == v) {
+                    printf("%lld\n", (long long)v);
+                } else {
+                    printf("%g\n", v);
+                }
             }
             p++;
         } else if (*p == 'c') {
@@ -1193,7 +1320,7 @@ static void dc_eval_string(const char *s) {
             }
             p++;
         } else if (*p == 'q') {
-            exit(0);
+            return;
         } else {
             p++;
         }
@@ -1250,6 +1377,7 @@ int cmd_sponge(Shell *self, int argc, char **argv) {
     size_t n;
     while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0) {
         if (len + n >= cap) {
+            if (cap > (SIZE_MAX - n) / 2) { free(buf); return 1; }
             cap = (cap * 2) + n;
             char *new_buf = (char *)realloc(buf, cap);
             if (!new_buf) {
@@ -1317,11 +1445,23 @@ int cmd_ts(Shell *self, int argc, char **argv) {
             SYSTEMTIME st;
             GetLocalTime(&st);
             if (fmt) {
-                char time_buf[128];
+                char time_buf[128] = {0};
                 time_t t = time(NULL);
                 struct tm *lt = localtime(&t);
-                strftime(time_buf, sizeof(time_buf), fmt, lt);
-                printf("%s %s", time_buf, line);
+                bool fmt_ok = (lt != NULL);
+                for (const char *fp = fmt; fmt_ok && *fp; fp++) {
+                    if (*fp == '%') {
+                        fp++;
+                        if (!*fp || strchr("aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%", *fp) == NULL) {
+                            fmt_ok = false;
+                        }
+                    }
+                }
+                if (fmt_ok && strftime(time_buf, sizeof(time_buf), fmt, lt) > 0) {
+                    printf("%s %s", time_buf, line);
+                } else {
+                    printf("%s", line);
+                }
             } else {
                 printf("%04d-%02d-%02d %02d:%02d:%02d.%03d %s",
                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
@@ -1478,9 +1618,13 @@ int cmd_morse(Shell *self, int argc, char **argv) {
         /* Decode Morse to ASCII */
         if (arg_start < argc) {
             char buf[4096] = {0};
+            size_t bpos = 0;
             for (int i = arg_start; i < argc; i++) {
-                strcat(buf, argv[i]);
-                strcat(buf, " ");
+                int n = snprintf(buf + bpos, sizeof(buf) - bpos, "%s ", argv[i]);
+                if (n <= 0 || (size_t)n >= sizeof(buf) - bpos) {
+                    break;
+                }
+                bpos += (size_t)n;
             }
             char *tok = strtok(buf, " \t\r\n");
             while (tok) {

@@ -25,7 +25,8 @@ typedef enum {
     AST_SELECT,
     AST_ANON_FUNC,
     AST_REDIR,
-    AST_PIPELINE
+    AST_PIPELINE,
+    AST_NOT
 } ASTNodeType;
 
 typedef struct CaseArm {
@@ -85,6 +86,7 @@ struct ASTNode {
         struct {
             char *line;
             char *heredoc_body;
+            bool heredoc_quoted;
         } raw_line;
         struct {
             char *init_expr;
@@ -105,6 +107,9 @@ struct ASTNode {
             ASTNode *left;
             ASTNode *right;
         } pipeline;
+        struct {
+            ASTNode *child;
+        } not_stmt;
     };
     ASTNode *next;
 };
@@ -140,6 +145,12 @@ typedef struct CallFrame {
     bool prev_pipefail;
     bool prev_extended_glob;
     bool prev_ksh_arrays;
+    bool prev_nounset;
+    bool prev_noglob;
+    bool prev_xtrace;
+    bool prev_allexport;
+    bool prev_noclobber;
+    bool prev_sh_word_split;
     struct CallFrame *prev;
 } CallFrame;
 

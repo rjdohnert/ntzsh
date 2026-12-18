@@ -15,18 +15,27 @@
 /*                                1. ROBOCOPY                                */
 /* ========================================================================= */
 
-static void delete_directory_recursive(const char *dir) {
+static void delete_directory_recursive_depth(const char *dir, int depth) {
+    if (!dir || depth > 64) return;
+    DWORD attr = GetFileAttributesA(dir);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        RemoveDirectoryA(dir);
+        return;
+    }
     char search_pattern[MAX_PATH];
-    snprintf(search_pattern, sizeof(search_pattern), "%s\\*", dir);
+    int sn = snprintf(search_pattern, sizeof(search_pattern), "%s\\*", dir);
+    if (sn < 0 || sn >= (int)sizeof(search_pattern)) return;
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search_pattern, &fd);
     if (hFind != INVALID_HANDLE_VALUE) {
         do {
             if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
             char subpath[MAX_PATH];
-            snprintf(subpath, sizeof(subpath), "%s\\%s", dir, fd.cFileName);
+            int pn = snprintf(subpath, sizeof(subpath), "%s\\%s", dir, fd.cFileName);
+            if (pn < 0 || pn >= (int)sizeof(subpath)) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                delete_directory_recursive(subpath);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) RemoveDirectoryA(subpath);
+                else delete_directory_recursive_depth(subpath, depth + 1);
             } else {
                 SetFileAttributesA(subpath, FILE_ATTRIBUTE_NORMAL);
                 DeleteFileA(subpath);
@@ -35,6 +44,10 @@ static void delete_directory_recursive(const char *dir) {
         FindClose(hFind);
     }
     RemoveDirectoryA(dir);
+}
+
+static void delete_directory_recursive(const char *dir) {
+    delete_directory_recursive_depth(dir, 0);
 }
 
 typedef struct RobocopyOpts {
@@ -74,24 +87,26 @@ typedef struct RobocopyOpts {
 static bool match_wildcard(const char *pattern, const char *text) {
     if (!pattern || !text) return false;
     if (strcmp(pattern, "*.*") == 0 || strcmp(pattern, "*") == 0) return true;
-    while (*pattern && *text) {
+    const char *star_pat = NULL;
+    const char *star_txt = NULL;
+    while (*text) {
         if (*pattern == '*') {
-            pattern++;
+            while (*pattern == '*') pattern++;
             if (!*pattern) return true;
-            while (*text) {
-                if (match_wildcard(pattern, text)) return true;
-                text++;
-            }
-            return false;
+            star_pat = pattern;
+            star_txt = text;
         } else if (*pattern == '?' || tolower((unsigned char)*pattern) == tolower((unsigned char)*text)) {
             pattern++;
             text++;
+        } else if (star_pat) {
+            pattern = star_pat;
+            text = ++star_txt;
         } else {
             return false;
         }
     }
     while (*pattern == '*') pattern++;
-    return (!*pattern && !*text);
+    return *pattern == '\0';
 }
 
 static bool is_excluded_file(const char *name, RobocopyOpts *opts) {
@@ -117,6 +132,7 @@ static bool matches_patterns(const char *name, RobocopyOpts *opts) {
 }
 
 static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_level, RobocopyOpts *opts) {
+    if (cur_level > 64) return;
     if (opts->max_level > 0 && cur_level > opts->max_level) return;
 
     if (!opts->list_only) {
@@ -130,7 +146,8 @@ static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_
 
     /* 1. Process files in current directory */
     char search_pattern[MAX_PATH];
-    snprintf(search_pattern, sizeof(search_pattern), "%s\\*", src_dir);
+    int spn = snprintf(search_pattern, sizeof(search_pattern), "%s\\*", src_dir);
+    if (spn < 0 || spn >= (int)sizeof(search_pattern)) return;
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search_pattern, &fd);
 
@@ -147,8 +164,12 @@ static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_
             opts->total_bytes += fsz;
 
             char src_file[MAX_PATH], dst_file[MAX_PATH];
-            snprintf(src_file, sizeof(src_file), "%s\\%s", src_dir, fd.cFileName);
-            snprintf(dst_file, sizeof(dst_file), "%s\\%s", dst_dir, fd.cFileName);
+            int n1 = snprintf(src_file, sizeof(src_file), "%s\\%s", src_dir, fd.cFileName);
+            int n2 = snprintf(dst_file, sizeof(dst_file), "%s\\%s", dst_dir, fd.cFileName);
+            if (n1 < 0 || n1 >= (int)sizeof(src_file) || n2 < 0 || n2 >= (int)sizeof(dst_file)) {
+                opts->failed_files++;
+                continue;
+            }
 
             bool needs_copy = true;
             WIN32_FIND_DATAA dst_fd;
@@ -175,7 +196,7 @@ static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_
                 for (int r = 0; r <= opts->retries; r++) {
                     cp_res = CopyFileA(src_file, dst_file, FALSE);
                     if (cp_res) break;
-                    if (r < opts->retries && opts->wait_sec > 0) Sleep(opts->wait_sec * 1000);
+                    if (r < opts->retries && opts->wait_sec > 0) Sleep((DWORD)opts->wait_sec * 1000u);
                 }
                 if (cp_res) {
                     opts->copied_files++;
@@ -202,11 +223,13 @@ static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_
             do {
                 if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
                 if (is_excluded_dir(fd.cFileName, opts)) continue;
 
                 char sub_src[MAX_PATH], sub_dst[MAX_PATH];
-                snprintf(sub_src, sizeof(sub_src), "%s\\%s", src_dir, fd.cFileName);
-                snprintf(sub_dst, sizeof(sub_dst), "%s\\%s", dst_dir, fd.cFileName);
+                int n1 = snprintf(sub_src, sizeof(sub_src), "%s\\%s", src_dir, fd.cFileName);
+                int n2 = snprintf(sub_dst, sizeof(sub_dst), "%s\\%s", dst_dir, fd.cFileName);
+                if (n1 < 0 || n1 >= (int)sizeof(sub_src) || n2 < 0 || n2 >= (int)sizeof(sub_dst)) continue;
 
                 robocopy_sync_dir(sub_src, sub_dst, cur_level + 1, opts);
 
@@ -221,14 +244,16 @@ static void robocopy_sync_dir(const char *src_dir, const char *dst_dir, int cur_
     /* 3. Handle PURGE / MIRROR */
     if (opts->purge || opts->mirror) {
         char dst_search[MAX_PATH];
-        snprintf(dst_search, sizeof(dst_search), "%s\\*", dst_dir);
+        int dsn = snprintf(dst_search, sizeof(dst_search), "%s\\*", dst_dir);
+        if (dsn < 0 || dsn >= (int)sizeof(dst_search)) return;
         hFind = FindFirstFileA(dst_search, &fd);
         if (hFind != INVALID_HANDLE_VALUE) {
             do {
                 if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
                 char test_src[MAX_PATH], target_dst[MAX_PATH];
-                snprintf(test_src, sizeof(test_src), "%s\\%s", src_dir, fd.cFileName);
-                snprintf(target_dst, sizeof(target_dst), "%s\\%s", dst_dir, fd.cFileName);
+                int n1 = snprintf(test_src, sizeof(test_src), "%s\\%s", src_dir, fd.cFileName);
+                int n2 = snprintf(target_dst, sizeof(target_dst), "%s\\%s", dst_dir, fd.cFileName);
+                if (n1 < 0 || n1 >= (int)sizeof(test_src) || n2 < 0 || n2 >= (int)sizeof(target_dst)) continue;
 
                 DWORD src_attr = GetFileAttributesA(test_src);
                 if (src_attr == INVALID_FILE_ATTRIBUTES) {
@@ -283,8 +308,17 @@ int cmd_robocopy(Shell *self, int argc, char **argv) {
         else if (_stricmp(arg, "/NFL") == 0) opts.no_file_list = true;
         else if (_stricmp(arg, "/NDL") == 0) opts.no_dir_list = true;
         else if (_stricmp(arg, "/NP") == 0) opts.no_progress = true;
-        else if (_strnicmp(arg, "/R:", 3) == 0) opts.retries = atoi(arg + 3);
-        else if (_strnicmp(arg, "/W:", 3) == 0) opts.wait_sec = atoi(arg + 3);
+        else if (_strnicmp(arg, "/R:", 3) == 0) {
+            int r = atoi(arg + 3);
+            if (r < 0) r = 0;
+            if (r > 1000000) r = 1000000;
+            opts.retries = r;
+        } else if (_strnicmp(arg, "/W:", 3) == 0) {
+            int w = atoi(arg + 3);
+            if (w < 0) w = 0;
+            if (w > 3600) w = 3600;
+            opts.wait_sec = w;
+        }
         else if (_stricmp(arg, "/XF") == 0) {
             while (i + 1 < argc && argv[i + 1][0] != '/') {
                 if (opts.xf_count < 32) strncpy(opts.exclude_files[opts.xf_count++], argv[++i], 63);
@@ -329,7 +363,12 @@ int cmd_robocopy(Shell *self, int argc, char **argv) {
 
     /* Print Summary Footer */
     now = time(NULL);
-    strftime(time_str, sizeof(time_str), "%a %b %d %H:%M:%S %Y", localtime(&now));
+    struct tm *tm_end = localtime(&now);
+    if (tm_end) {
+        strftime(time_str, sizeof(time_str), "%a %b %d %H:%M:%S %Y", tm_end);
+    } else {
+        snprintf(time_str, sizeof(time_str), "unknown");
+    }
 
     printf("\n-------------------------------------------------------------------------------\n");
     printf("               Total    Copied   Skipped  Mismatch    FAILED    Extras\n");
@@ -367,13 +406,15 @@ typedef struct XcopyOpts {
     int files_copied;
 } XcopyOpts;
 
-static void xcopy_walk(const char *src_dir, const char *dst_dir, XcopyOpts *opts) {
+static void xcopy_walk(const char *src_dir, const char *dst_dir, XcopyOpts *opts, int depth) {
+    if (depth > 64) return;
     if (!opts->list_only) {
         CreateDirectoryA(dst_dir, NULL);
     }
 
     char search[MAX_PATH];
-    snprintf(search, sizeof(search), "%s\\*", src_dir);
+    int sn = snprintf(search, sizeof(search), "%s\\*", src_dir);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -383,12 +424,14 @@ static void xcopy_walk(const char *src_dir, const char *dst_dir, XcopyOpts *opts
         if (!opts->hidden_system && (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
 
         char src_sub[MAX_PATH], dst_sub[MAX_PATH];
-        snprintf(src_sub, sizeof(src_sub), "%s\\%s", src_dir, fd.cFileName);
-        snprintf(dst_sub, sizeof(dst_sub), "%s\\%s", dst_dir, fd.cFileName);
+        int s1 = snprintf(src_sub, sizeof(src_sub), "%s\\%s", src_dir, fd.cFileName);
+        int s2 = snprintf(dst_sub, sizeof(dst_sub), "%s\\%s", dst_dir, fd.cFileName);
+        if (s1 <= 0 || s1 >= (int)sizeof(src_sub) || s2 <= 0 || s2 >= (int)sizeof(dst_sub)) continue;
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             if (opts->subdirs || opts->empty_subdirs) {
-                xcopy_walk(src_sub, dst_sub, opts);
+                xcopy_walk(src_sub, dst_sub, opts, depth + 1);
             }
         } else {
             if (opts->tree_only) continue;
@@ -481,11 +524,12 @@ int cmd_xcopy(Shell *self, int argc, char **argv) {
     }
 
     if (src_attr & FILE_ATTRIBUTE_DIRECTORY) {
-        xcopy_walk(src, dst, &opts);
+        xcopy_walk(src, dst, &opts, 0);
     } else {
         /* Single file copy */
         char dst_path[MAX_PATH];
         strncpy(dst_path, dst, sizeof(dst_path) - 1);
+        dst_path[sizeof(dst_path) - 1] = '\0';
         DWORD dst_attr = GetFileAttributesA(dst);
         if (dst_attr != INVALID_FILE_ATTRIBUTES && (dst_attr & FILE_ATTRIBUTE_DIRECTORY)) {
             const char *slash = strrchr(src, '\\');
@@ -537,13 +581,15 @@ static bool rsync_is_excluded(const char *name, RsyncOpts *opts) {
     return false;
 }
 
-static void rsync_walk(const char *src, const char *dst, RsyncOpts *opts) {
+static void rsync_walk(const char *src, const char *dst, RsyncOpts *opts, int depth) {
+    if (depth > 64) return;
     if (!opts->dry_run) {
         CreateDirectoryA(dst, NULL);
     }
 
     char search[MAX_PATH];
-    snprintf(search, sizeof(search), "%s\\*", src);
+    int sn = snprintf(search, sizeof(search), "%s\\*", src);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -553,12 +599,14 @@ static void rsync_walk(const char *src, const char *dst, RsyncOpts *opts) {
         if (rsync_is_excluded(fd.cFileName, opts)) continue;
 
         char src_item[MAX_PATH], dst_item[MAX_PATH];
-        snprintf(src_item, sizeof(src_item), "%s\\%s", src, fd.cFileName);
-        snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst, fd.cFileName);
+        int s1 = snprintf(src_item, sizeof(src_item), "%s\\%s", src, fd.cFileName);
+        int s2 = snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst, fd.cFileName);
+        if (s1 <= 0 || s1 >= (int)sizeof(src_item) || s2 <= 0 || s2 >= (int)sizeof(dst_item)) continue;
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             if (opts->recursive) {
-                rsync_walk(src_item, dst_item, opts);
+                rsync_walk(src_item, dst_item, opts, depth + 1);
             }
         } else {
             unsigned long long fsz = (((unsigned long long)fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
@@ -602,26 +650,29 @@ static void rsync_walk(const char *src, const char *dst, RsyncOpts *opts) {
 
     if (opts->delete_extra) {
         char dst_search[MAX_PATH];
-        snprintf(dst_search, sizeof(dst_search), "%s\\*", dst);
-        h = FindFirstFileA(dst_search, &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-                char test_s[MAX_PATH], del_d[MAX_PATH];
-                snprintf(test_s, sizeof(test_s), "%s\\%s", src, fd.cFileName);
-                snprintf(del_d, sizeof(del_d), "%s\\%s", dst, fd.cFileName);
-                if (GetFileAttributesA(test_s) == INVALID_FILE_ATTRIBUTES) {
-                    if (opts->verbose) printf("deleting %s\n", fd.cFileName);
-                    if (!opts->dry_run) {
-                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                            delete_directory_recursive(del_d);
-                        } else {
-                            DeleteFileA(del_d);
+        int dsn = snprintf(dst_search, sizeof(dst_search), "%s\\*", dst);
+        if (dsn > 0 && dsn < (int)sizeof(dst_search)) {
+            h = FindFirstFileA(dst_search, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                    char test_s[MAX_PATH], del_d[MAX_PATH];
+                    int t1 = snprintf(test_s, sizeof(test_s), "%s\\%s", src, fd.cFileName);
+                    int t2 = snprintf(del_d, sizeof(del_d), "%s\\%s", dst, fd.cFileName);
+                    if (t1 <= 0 || t1 >= (int)sizeof(test_s) || t2 <= 0 || t2 >= (int)sizeof(del_d)) continue;
+                    if (GetFileAttributesA(test_s) == INVALID_FILE_ATTRIBUTES) {
+                        if (opts->verbose) printf("deleting %s\n", fd.cFileName);
+                        if (!opts->dry_run) {
+                            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                delete_directory_recursive(del_d);
+                            } else {
+                                DeleteFileA(del_d);
+                            }
                         }
                     }
-                }
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
+                } while (FindNextFileA(h, &fd));
+                FindClose(h);
+            }
         }
     }
 }
@@ -705,16 +756,20 @@ int cmd_rsync(Shell *self, int argc, char **argv) {
             continue;
         }
         if (a & FILE_ATTRIBUTE_DIRECTORY) {
-            rsync_walk(clean_src, dest, &opts);
+            rsync_walk(clean_src, dest, &opts, 0);
         } else {
             char dpath[MAX_PATH];
             strncpy(dpath, dest, sizeof(dpath) - 1);
+            dpath[sizeof(dpath) - 1] = '\0';
             DWORD da = GetFileAttributesA(dest);
             if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_DIRECTORY)) {
                 const char *slash = strrchr(clean_src, '\\');
                 if (!slash) slash = strrchr(clean_src, '/');
                 const char *fn = slash ? (slash + 1) : clean_src;
-                snprintf(dpath, sizeof(dpath), "%s\\%s", dest, fn);
+                if (snprintf(dpath, sizeof(dpath), "%s\\%s", dest, fn) >= (int)sizeof(dpath)) {
+                    fprintf(stderr, "rsync: destination path too long\n");
+                    continue;
+                }
             }
             if (opts.verbose) printf("%s\n", clean_src);
             if (!opts.dry_run) CopyFileA(clean_src, dpath, FALSE);

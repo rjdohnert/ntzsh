@@ -19,6 +19,7 @@ src/bsd/bsd_file.c
 src/bsd/bsd_hash.c
 src/bsd/bsd_ed25519.c
 src/bsd/bsd_sys.c
+src/bsd/bsd_doas.c
 src/bsd/bsd_bin.c
 src/bsd/bsd_proc.c
 src/bsd/bsd_util.c
@@ -31,6 +32,7 @@ src/bsd/bsd_transfer.c
 src/bsd/bsd_archive.c
 src/bsd/bsd_compress.c
 src/bsd/bsd_jq.c
+src/bsd/bsd_posix.c
 src/core/job_control.c
 src/core/zmodload.c
 src/core/shell_utils.c

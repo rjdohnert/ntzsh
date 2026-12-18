@@ -46,7 +46,7 @@ bool get_git_branch(const char *cwd, char *branch_out, size_t max_len) {
                             while (*gd == ' ' || *gd == '\t') gd++;
                             char *nl = strpbrk(gd, "\r\n");
                             if (nl) *nl = '\0';
-                            if (gd[1] == ':' || (gd[0] == '\\' && gd[1] == '\\')) {
+                            if (gd[0] != '\0' && (gd[1] == ':' || (gd[0] == '\\' && gd[1] == '\\'))) {
                                 snprintf(head_path, sizeof(head_path), "%s\\HEAD", gd);
                             } else {
                                 snprintf(head_path, sizeof(head_path), "%s\\%s\\HEAD", check_dir, gd);
@@ -231,7 +231,87 @@ bool get_aws_badge(char *badge_out, size_t max_len) {
     return true;
 }
 
-int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
+bool shell_detect_light_background(void) {
+    char theme_env[32] = {0};
+    DWORD tn = GetEnvironmentVariableA("NTZSH_THEME", theme_env, sizeof(theme_env));
+    if (tn > 0 && tn < sizeof(theme_env)) {
+        if (_stricmp(theme_env, "light") == 0) return true;
+        if (_stricmp(theme_env, "dark") == 0) return false;
+    }
+
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD out_mode = 0, in_mode = 0;
+    if (hOut != INVALID_HANDLE_VALUE && hIn != INVALID_HANDLE_VALUE &&
+        GetConsoleMode(hOut, &out_mode) && GetConsoleMode(hIn, &in_mode)) {
+        /* 1. Try OSC 11 background color query on VT-enabled consoles (e.g. Windows Terminal) */
+        char wt_buf[16] = {0};
+        if ((out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) &&
+            GetEnvironmentVariableA("WT_SESSION", wt_buf, sizeof(wt_buf)) > 0) {
+            DWORD raw_in = in_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
+            raw_in |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if (SetConsoleMode(hIn, raw_in)) {
+                DWORD written = 0;
+                const char *query = "\x1b]11;?\x1b\\";
+                WriteConsoleA(hOut, query, (DWORD)strlen(query), &written, NULL);
+
+                char resp[128] = {0};
+                size_t rlen = 0;
+                ULONGLONG start_t = GetTickCount64();
+                while (rlen + 1 < sizeof(resp) && (GetTickCount64() - start_t) < 40) {
+                    if (WaitForSingleObject(hIn, 15) != WAIT_OBJECT_0) break;
+                    DWORD avail = 0;
+                    if (!GetNumberOfConsoleInputEvents(hIn, &avail) || avail == 0) break;
+                    DWORD nread = 0;
+                    char ch = 0;
+                    if (!ReadFile(hIn, &ch, 1, &nread, NULL) || nread == 0) break;
+                    resp[rlen++] = ch;
+                    if (ch == '\x07' || (rlen >= 2 && resp[rlen - 2] == '\x1b' && ch == '\\')) break;
+                }
+                resp[rlen] = '\0';
+                SetConsoleMode(hIn, in_mode);
+
+                const char *rgb = strstr(resp, "rgb:");
+                if (rgb) {
+                    unsigned int r = 0, g = 0, b = 0;
+                    if (sscanf(rgb + 4, "%x/%x/%x", &r, &g, &b) == 3) {
+                        double nr = (r > 255) ? ((double)r / 65535.0) : ((double)r / 255.0);
+                        double ng = (g > 255) ? ((double)g / 65535.0) : ((double)g / 255.0);
+                        double nb = (b > 255) ? ((double)b / 65535.0) : ((double)b / 255.0);
+                        double lum = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
+                        return lum > 0.5;
+                    }
+                }
+            }
+        }
+
+        /* 2. Fallback: inspect Win32 console screen buffer background attribute nibble */
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(hOut, &csbi)) {
+            WORD bg = (csbi.wAttributes >> 4) & 0x0F;
+            int rgb_bits = ((bg & 1) ? 1 : 0) + ((bg & 2) ? 1 : 0) + ((bg & 4) ? 1 : 0);
+            if (rgb_bits >= 2 && ((bg & 8) || bg == 7)) return true;
+        }
+    }
+    return false;
+}
+
+void shell_apply_adaptive_palette(Shell *self, bool force_defaults) {
+    if (!self) return;
+    if (self->prompt_light_bg) {
+        if (force_defaults || strcmp(self->color_user, "130;170;255") == 0) strcpy(self->color_user, "24;90;180");
+        if (force_defaults || strcmp(self->color_host, "255;203;107") == 0) strcpy(self->color_host, "175;95;0");
+        if (force_defaults || strcmp(self->color_cwd, "199;146;234") == 0) strcpy(self->color_cwd, "115;40;160");
+        if (force_defaults || strcmp(self->color_symbol, "195;232;141") == 0) strcpy(self->color_symbol, "25;125;50");
+    } else if (force_defaults) {
+        strcpy(self->color_user, "130;170;255");
+        strcpy(self->color_host, "255;203;107");
+        strcpy(self->color_cwd, "199;146;234");
+        strcpy(self->color_symbol, "195;232;141");
+    }
+}
+
+int shell_format_prompt_str(Shell *self, const char *override_fmt, char *dest, size_t dest_size) {
     static char cached_user[128] = {0};
     static char cached_host[MAX_COMPUTERNAME_LENGTH + 1] = {0};
     static char cached_home[MAX_PATH] = {0};
@@ -250,8 +330,10 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
     }
 
     char display_cwd[MAX_PATH];
-    if (cached_home[0] && _strnicmp(self->cwd, cached_home, strlen(cached_home)) == 0) {
-        snprintf(display_cwd, sizeof(display_cwd), "~%s", self->cwd + strlen(cached_home));
+    size_t home_len = strlen(cached_home);
+    if (cached_home[0] && _strnicmp(self->cwd, cached_home, home_len) == 0 &&
+        (self->cwd[home_len] == '\0' || self->cwd[home_len] == '\\' || self->cwd[home_len] == '/')) {
+        snprintf(display_cwd, sizeof(display_cwd), "~%s", self->cwd + home_len);
     } else {
         strncpy(display_cwd, self->cwd, sizeof(display_cwd) - 1);
         display_cwd[sizeof(display_cwd) - 1] = '\0';
@@ -263,20 +345,22 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
     get_virtualenv_badge(venv_badge, sizeof(venv_badge));
 
     char env_prompt_buf[1024] = {0};
-    const char *fmt = self->prompt_format;
-    if (GetEnvironmentVariableA("PS1", env_prompt_buf, sizeof(env_prompt_buf)) > 0 && env_prompt_buf[0]) {
-        fmt = env_prompt_buf;
-    } else if (GetEnvironmentVariableA("PROMPT", env_prompt_buf, sizeof(env_prompt_buf)) > 0 &&
-               env_prompt_buf[0] &&
-               strcmp(env_prompt_buf, "$P$G") != 0 &&
-               strcmp(env_prompt_buf, "$p$g") != 0) {
-        fmt = env_prompt_buf;
-    }
-    if (self->prompt_twoline) {
-        if (self->last_exit_code != 0) {
-            fmt = "%v%n@%m %~%b \x1b[31m[%?]\x1b[0m\n%#";
-        } else {
-            fmt = "%v%n@%m %~%b\n%#";
+    const char *fmt = override_fmt ? override_fmt : self->prompt_format;
+    if (!override_fmt) {
+        if (GetEnvironmentVariableA("PS1", env_prompt_buf, sizeof(env_prompt_buf)) > 0 && env_prompt_buf[0]) {
+            fmt = env_prompt_buf;
+        } else if (GetEnvironmentVariableA("PROMPT", env_prompt_buf, sizeof(env_prompt_buf)) > 0 &&
+                   env_prompt_buf[0] &&
+                   strcmp(env_prompt_buf, "$P$G") != 0 &&
+                   strcmp(env_prompt_buf, "$p$g") != 0) {
+            fmt = env_prompt_buf;
+        }
+        if (self->prompt_twoline) {
+            if (self->last_exit_code != 0) {
+                fmt = "%v%n@%m %~%b \x1b[31m[%?]\x1b[0m\n%#";
+            } else {
+                fmt = "%v%n@%m %~%b\n%#";
+            }
         }
     }
 
@@ -306,14 +390,15 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
 
     while (*p && out < out_end) {
         if (*p == '%' && *(p + 1)) {
-            p++;
+            if (*p) p++;
             switch (*p) {
                 case 'n': PROMPT_APPEND("\x1b[38;2;%sm%s\x1b[0m", self->color_user, cached_user); break;
                 case 'm': PROMPT_APPEND("\x1b[38;2;%sm%s\x1b[0m", self->color_host, cached_host); break;
                 case '~':
                     PROMPT_APPEND("\x1b[38;2;%sm%s\x1b[0m", self->color_cwd, display_cwd);
                     if (!has_b_token && git_branch[0]) {
-                        PROMPT_APPEND(" \x1b[33mgit:(%s)\x1b[0m", git_branch);
+                        if (self->prompt_light_bg) PROMPT_APPEND(" \x1b[38;2;165;90;0mgit:(%s)\x1b[0m", git_branch);
+                        else PROMPT_APPEND(" \x1b[33mgit:(%s)\x1b[0m", git_branch);
                     }
                     break;
                 case 'B':
@@ -325,7 +410,8 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
                         in_bold = false;
                         PROMPT_APPEND("\x1b[22m");
                     } else if (git_branch[0]) {
-                        PROMPT_APPEND("\x1b[33m(%s)\x1b[0m", git_branch);
+                        if (self->prompt_light_bg) PROMPT_APPEND("\x1b[38;2;165;90;0m(%s)\x1b[0m", git_branch);
+                        else PROMPT_APPEND("\x1b[33m(%s)\x1b[0m", git_branch);
                     }
                     break;
                 case 'F':
@@ -360,7 +446,7 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
                 case 'k': PROMPT_APPEND("\x1b[49m"); break;
                 case '(': {
                     /* Conditional ternary %(?.true.false) or %(N?.true.false) */
-                    p++;
+                    if (*p) p++;
                     int target_val = 0;
                     if (*p >= '0' && *p <= '9') {
                         target_val = atoi(p);
@@ -370,9 +456,15 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
                     char delim = *p ? *p++ : '.';
                     char tbuf[256] = {0}, fbuf[256] = {0};
                     size_t ti = 0, fi = 0;
-                    while (*p && *p != delim && ti + 1 < sizeof(tbuf)) tbuf[ti++] = *p++;
+                    while (*p && *p != delim) {
+                        if (ti + 1 < sizeof(tbuf)) tbuf[ti++] = *p;
+                        p++;
+                    }
                     if (*p == delim) p++;
-                    while (*p && *p != ')' && fi + 1 < sizeof(fbuf)) fbuf[fi++] = *p++;
+                    while (*p && *p != ')') {
+                        if (fi + 1 < sizeof(fbuf)) fbuf[fi++] = *p;
+                        p++;
+                    }
                     bool cond = (cond_ch == '?') ? (self->last_exit_code == target_val) : false;
                     const char *chosen = cond ? tbuf : fbuf;
                     char saved_fmt[256];
@@ -410,13 +502,15 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
                 }
                 case 'v':
                     if (venv_badge[0]) {
-                        PROMPT_APPEND("\x1b[34m%s\x1b[0m ", venv_badge);
+                        if (self->prompt_light_bg) PROMPT_APPEND("\x1b[38;2;20;90;170m%s\x1b[0m ", venv_badge);
+                        else PROMPT_APPEND("\x1b[34m%s\x1b[0m ", venv_badge);
                     }
                     break;
                 case 'A': {
                     char az_badge[96] = {0};
                     if (get_azure_badge(az_badge, sizeof(az_badge))) {
-                        PROMPT_APPEND("\x1b[36m%s\x1b[0m", az_badge);
+                        if (self->prompt_light_bg) PROMPT_APPEND("\x1b[38;2;0;120;135m%s\x1b[0m", az_badge);
+                        else PROMPT_APPEND("\x1b[36m%s\x1b[0m", az_badge);
                     }
                     break;
                 }
@@ -451,7 +545,8 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
                 }
                 case '#':
                     if (self->last_exit_code != 0) {
-                        PROMPT_APPEND("\x1b[91m%s\x1b[0m", self->prompt_twoline ? "❯" : "%");
+                        if (self->prompt_light_bg) PROMPT_APPEND("\x1b[38;2;185;28;28m%s\x1b[0m", self->prompt_twoline ? "❯" : "%");
+                        else PROMPT_APPEND("\x1b[91m%s\x1b[0m", self->prompt_twoline ? "❯" : "%");
                     } else {
                         PROMPT_APPEND("\x1b[38;2;%sm%s\x1b[0m", self->color_symbol, self->prompt_twoline ? "❯" : "%");
                     }
@@ -463,12 +558,16 @@ int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
         } else {
             *out++ = *p;
         }
-        p++;
+        if (*p) p++;
     }
 #undef PROMPT_APPEND
-    if (out < out_end) *out++ = ' ';
+    if (out < out_end && !override_fmt) *out++ = ' ';
     *out = '\0';
     return (int)(out - dest);
+}
+
+int shell_format_prompt(Shell *self, char *dest, size_t dest_size) {
+    return shell_format_prompt_str(self, NULL, dest, dest_size);
 }
 
 void shell_render_prompt_impl(Shell *self) {

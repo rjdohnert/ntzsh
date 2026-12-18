@@ -47,10 +47,12 @@ For years, developers and sysadmins who love Zsh on Linux and macOS were forced 
   kubectl get pods -A -o json | jq '.items[] | {name: .metadata.name, status: .status.phase}'
   ```
 
-* **AWS CLI & Azure CLI**: Parse AWS JSON streams, configure credentials, and automate deployments without downloading external coreutils or dealing with PowerShell syntax verbosity:
+* **AWS CLI & Azure Native Integration**: Parse AWS JSON streams with `jq`, get automatic `k8s`/`aws`/`az` prompt context badges (`%A` for Azure subscription), switch Azure subscriptions natively with `azsub`, fetch Managed Identity tokens via `azimds`, call Azure Resource Manager APIs directly with `azrest`, and get deep Tab completion for `kubectl`, `aws`, `helm`, and `az`:
 
   ```zsh
   aws ec2 describe-instances | jq '.Reservations[].Instances[] | {id: .InstanceId, state: .State.Name}'
+  azsub my-prod-subscription
+  azrest GET /subscriptions?api-version=2022-12-01 | jq '.value[].displayName'
   ```
 
 ### 2. Git & Developer Workflows
@@ -94,10 +96,13 @@ For years, developers and sysadmins who love Zsh on Linux and macOS were forced 
 | **85+ Integrated Builtins** | Full implementations of `grep`, `sed`, `awk`, `jq`, `top`, `tar`, `zip`, `unzip`, `gzip`, `nc`, `sockstat`, `traceroute`, `diff`, `patch`, `tree`, `fuser`, `dos2unix`, `unix2dos`, `pgrep`, `pkill`, and many more. |
 | **Z-Shell Line Editor (ZLE)** | Full Vi modal editing (`bindkey -v`) and Emacs mode (`bindkey -e`), syntax highlighting, Fish-style autosuggestions, auto-closing brackets/quotes, and interactive menu tab completion. |
 | **Multidimensional History** | Incremental fuzzy reverse search (`Ctrl+R`) and historic command recall across sessions. |
+| **Oh My Zsh & Compsys** | Compatible with `oh-my-zsh.sh` plugins and themes: `$fpath`, `autoload -Uz`, `emulate -L zsh`, `compinit`, `zstyle`, `compadd`, `compset`, `_arguments`, `_describe`, `zle -N` widgets, 1-based/associative arrays, and `zmodload` virtual modules (`zsh/datetime`, `zsh/stat`, `zsh/parameter`, `zsh/zleparameter`, `zsh/zpty`, `zsh/complist`). |
+| **Native Azure & Cloud Context** | Built-in `azsub`, `azimds`, and `azrest` commands for subscription switching, IMDS/MSI tokens, and ARM REST calls, plus live `(k8s:...)`, `(aws:...)`, and `az:<subscription>` prompt badges and `kubectl`/`aws`/`az`/`helm` Tab completion. |
+| **Adaptive Light/Dark Theme** | Automatically detects light vs. dark terminal backgrounds (OSC 11 / Win32 console attributes, overridable via `NTZSH_THEME=light\|dark`) and switches prompt, `RPROMPT`, and command-entry syntax highlighting to high-contrast colors. |
 | **Native NT Job Control** | True process suspension and resumption (`Ctrl+Z`, `bg`, `fg`, `stop`) mapped directly to `NtSuspendProcess` and `NtResumeProcess`. |
 | **UNC Network Paths** | Native `pushd \\server\share` automatically provisions and manages temporary network drive allocations. |
 | **Cryptographic Digests & Signing** | Built-in `signify` (OpenBSD Ed25519 signing/verification), `sha512`, `sha384`, `sha256`, `md5`, and `cksum`. |
-| **Built-in Self-Test Battery** | Instantaneous regression verification (`zsh --self-test` or `self-test`) executing 45 unit and end-to-end subsystem tests in under one second. |
+| **Built-in Self-Test Battery** | Instantaneous regression verification (`zsh --self-test` or `self-test`) executing 69 unit and end-to-end subsystem tests in under one second. |
 
 ---
 

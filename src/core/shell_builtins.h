@@ -32,5 +32,14 @@ int builtin_read(struct Shell *self, int argc, char **argv);
 int builtin_getopts(struct Shell *self, int argc, char **argv);
 int builtin_wt(struct Shell *self, int argc, char **argv);
 int builtin_compdef(struct Shell *self, int argc, char **argv);
+int builtin_shift(struct Shell *self, int argc, char **argv);
+int builtin_readonly(struct Shell *self, int argc, char **argv);
+int builtin_umask(struct Shell *self, int argc, char **argv);
+int builtin_times(struct Shell *self, int argc, char **argv);
+int builtin_hash(struct Shell *self, int argc, char **argv);
+int builtin_set(struct Shell *self, int argc, char **argv);
+int builtin_type(struct Shell *self, int argc, char **argv);
+int builtin_fc(struct Shell *self, int argc, char **argv);
+int builtin_newgrp(struct Shell *self, int argc, char **argv);
 
 #endif /* NTZSH_SHELL_BUILTINS_H */

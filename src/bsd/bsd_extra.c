@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <io.h>
 #include <ctype.h>
 #include <stdbool.h>
 #include <time.h>
@@ -283,7 +284,10 @@ int cmd_apply(Shell *self, int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
-            chunk = atoi(argv[i] + 1);
+            long val = strtol(argv[i] + 1, NULL, 10);
+            if (val <= 0) chunk = 1;
+            else if (val > argc) chunk = argc;
+            else chunk = (int)val;
             arg_start = i + 1;
         } else if (strcmp(argv[i], "-d") == 0) {
             debug = true;
@@ -315,17 +319,28 @@ int cmd_apply(Shell *self, int argc, char **argv) {
 
     if (chunk <= 0) chunk = 1;
 
-    char template[64][NTZSH_MAX_INPUT] = {{0}};
+    typedef char ApplyBuf[64][NTZSH_MAX_INPUT];
+    ApplyBuf *template_ptr = (ApplyBuf *)calloc(1, sizeof(ApplyBuf));
+    ApplyBuf *expanded_ptr = (ApplyBuf *)calloc(1, sizeof(ApplyBuf));
+    if (!template_ptr || !expanded_ptr) {
+        free(template_ptr);
+        free(expanded_ptr);
+        return 1;
+    }
+    char (*template)[NTZSH_MAX_INPUT] = *template_ptr;
     int template_argc = 0;
     if (!apply_parse_template(cmd_name, template, 64, &template_argc) ||
         template_argc == 0) {
+        free(template_ptr);
+        free(expanded_ptr);
         fprintf(stderr, "apply: invalid command template\n");
         return 1;
     }
 
     int result = 0;
-    for (int idx = arg_start; idx < argc; idx += chunk) {
-        char expanded[64][NTZSH_MAX_INPUT] = {{0}};
+    for (int idx = arg_start; idx < argc; ) {
+        char (*expanded)[NTZSH_MAX_INPUT] = *expanded_ptr;
+        memset(expanded, 0, sizeof(ApplyBuf));
         char *run_argv[80] = {0};
         int run_argc = 0;
         for (int a = 0; a < template_argc; a++) {
@@ -336,9 +351,11 @@ int cmd_apply(Shell *self, int argc, char **argv) {
                 if (*p == magic && isdigit((unsigned char)*(p + 1))) {
                     int pnum = *(p + 1) - '0';
                     int target_arg = idx + pnum - 1;
-                    if (target_arg < argc) {
+                    if (pnum >= 1 && target_arg < argc) {
                         size_t arg_len = strlen(argv[target_arg]);
                         if (len + arg_len + 1 >= sizeof(expanded[a])) {
+                            free(template_ptr);
+                            free(expanded_ptr);
                             fprintf(stderr, "apply: command too long\n");
                             return 1;
                         }
@@ -347,6 +364,8 @@ int cmd_apply(Shell *self, int argc, char **argv) {
                     }
                     p++;
                 } else if (len + 2 >= sizeof(expanded[a])) {
+                    free(template_ptr);
+                    free(expanded_ptr);
                     fprintf(stderr, "apply: command too long\n");
                     return 1;
                 } else {
@@ -358,7 +377,7 @@ int cmd_apply(Shell *self, int argc, char **argv) {
             run_argv[run_argc++] = out;
         }
         if (max_param == 0) {
-            for (int k = 0; k < chunk && (idx + k) < argc; k++) {
+            for (int k = 0; k < chunk && (idx + k) < argc && run_argc < 79; k++) {
                 run_argv[run_argc++] = argv[idx + k];
             }
         }
@@ -372,8 +391,12 @@ int cmd_apply(Shell *self, int argc, char **argv) {
             int current = shell_execute_argv(self, run_argc, run_argv);
             if (current != 0) result = current;
         }
+        if (chunk > argc - idx) break;
+        idx += chunk;
     }
 
+    free(template_ptr);
+    free(expanded_ptr);
     fflush(stdout);
     return result;
 }
@@ -420,13 +443,25 @@ int cmd_rs(Shell *self, int argc, char **argv) {
             if (!*p) break;
             char *start = p;
             while (*p && *p != in_sep && *p != '\r' && *p != '\n' && !(in_sep == ' ' && isspace((unsigned char)*p))) p++;
-            size_t tlen = p - start;
+            size_t tlen = (size_t)(p - start);
             char *tok = (char *)malloc(tlen + 1);
+            if (!tok) {
+                for (size_t k = 0; k < count; k++) free(tokens[k]);
+                free(tokens);
+                return 1;
+            }
             memcpy(tok, start, tlen);
             tok[tlen] = '\0';
             if (count >= cap) {
                 cap *= 2;
-                tokens = (char **)realloc(tokens, cap * sizeof(char *));
+                char **grown = (char **)realloc(tokens, cap * sizeof(char *));
+                if (!grown) {
+                    free(tok);
+                    for (size_t k = 0; k < count; k++) free(tokens[k]);
+                    free(tokens);
+                    return 1;
+                }
+                tokens = grown;
             }
             tokens[count++] = tok;
         }
@@ -452,8 +487,9 @@ int cmd_rs(Shell *self, int argc, char **argv) {
     if (transpose) {
         for (int c = 0; c < cols; c++) {
             for (int r = 0; r < rows; r++) {
-                int idx = r * cols + c;
-                if (idx < (int)count) {
+                if (cols <= 0 || (size_t)r > SIZE_MAX / (size_t)cols) continue;
+                size_t idx = (size_t)r * (size_t)cols + (size_t)c;
+                if (idx < count) {
                     printf("%s", tokens[idx]);
                     if (r + 1 < rows) {
                         for (int g = 0; g < gutter; g++) putchar(out_sep);
@@ -465,10 +501,11 @@ int cmd_rs(Shell *self, int argc, char **argv) {
     } else {
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
-                int idx = r * cols + c;
-                if (idx < (int)count) {
+                if (cols <= 0 || (size_t)r > SIZE_MAX / (size_t)cols) continue;
+                size_t idx = (size_t)r * (size_t)cols + (size_t)c;
+                if (idx < count) {
                     printf("%s", tokens[idx]);
-                    if (c + 1 < cols && (idx + 1) < (int)count) {
+                    if (c + 1 < cols && (idx + 1) < count) {
                         for (int g = 0; g < gutter; g++) putchar(out_sep);
                     }
                 }
@@ -583,7 +620,10 @@ int cmd_shuf(Shell *self, int argc, char **argv) {
             zero_term = true;
         } else if (strcmp(argv[arg_idx], "-i") == 0 && arg_idx + 1 < argc) {
             has_range = true;
-            sscanf(argv[++arg_idx], "%d-%d", &range_lo, &range_hi);
+            if (sscanf(argv[++arg_idx], "%d-%d", &range_lo, &range_hi) != 2) {
+                fprintf(stderr, "shuf: invalid input range\n");
+                return 1;
+            }
         } else if (argv[arg_idx][0] != '-') {
             break;
         }
@@ -614,9 +654,11 @@ int cmd_shuf(Shell *self, int argc, char **argv) {
             if (out != stdout) fclose(out);
             return 1;
         }
-        for (size_t i = 0; i < n; i++) nums[i] = range_lo + (int)i;
+        for (size_t i = 0; i < n; i++) nums[i] = (int)((long long)range_lo + (long long)i);
+        uint64_t rng = ((uint64_t)time(NULL) << 32) ^ (uint64_t)GetCurrentProcessId() ^ (uintptr_t)nums;
         for (size_t i = n - 1; i > 0; i--) {
-            size_t j = (size_t)rand() % (i + 1);
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            size_t j = (size_t)(rng % (i + 1));
             int tmp = nums[i]; nums[i] = nums[j]; nums[j] = tmp;
         }
         size_t emit = (count_limit >= 0 && (size_t)count_limit < n) ? (size_t)count_limit : n;
@@ -656,6 +698,12 @@ int cmd_shuf(Shell *self, int argc, char **argv) {
         size_t cap = 256;
         size_t n = 0;
         char **lines = (char **)malloc(cap * sizeof(char *));
+        if (!lines) {
+            fprintf(stderr, "shuf: memory allocation failed\n");
+            if (in != stdin) fclose(in);
+            if (out != stdout) fclose(out);
+            return 1;
+        }
         char linebuf[4096];
 
         while (fgets(linebuf, sizeof(linebuf), in)) {
@@ -751,16 +799,38 @@ int cmd_script(Shell *self, int argc, char **argv) {
         char cmdline[4096] = {0};
         size_t len = 0;
         for (int i = cmd_start; i < argc; i++) {
-            len += snprintf(cmdline + len, sizeof(cmdline) - len, "%s%s", (i == cmd_start) ? "" : " ", argv[i]);
+            if (!bsd_append_shell_arg(cmdline, sizeof(cmdline), &len, argv[i], i > cmd_start)) break;
         }
-        FILE *pipe = _popen(cmdline, "r");
-        if (pipe) {
-            char chunk[1024];
-            while (fgets(chunk, sizeof(chunk), pipe)) {
-                fputs(chunk, stdout);
-                fputs(chunk, fp);
+        char tdir[MAX_PATH] = {0}, tfile[MAX_PATH] = {0};
+        DWORD tdl = GetTempPathA(sizeof(tdir), tdir);
+        if (tdl > 0 && tdl < sizeof(tdir) && GetTempFileNameA(tdir, "scr", 0, tfile) != 0) {
+            FILE *cfp = fopen(tfile, "wb");
+            if (cfp) {
+                fflush(stdout);
+                int saved_out = _dup(_fileno(stdout));
+                if (saved_out >= 0) {
+                    _dup2(_fileno(cfp), _fileno(stdout));
+                    fclose(cfp);
+                    self->vptr->execute_line(self, cmdline);
+                    fflush(stdout);
+                    _dup2(saved_out, _fileno(stdout));
+                    _close(saved_out);
+                } else {
+                    fclose(cfp);
+                    self->vptr->execute_line(self, cmdline);
+                    fflush(stdout);
+                }
             }
-            _pclose(pipe);
+            FILE *rfp = fopen(tfile, "r");
+            if (rfp) {
+                char chunk[1024];
+                while (fgets(chunk, sizeof(chunk), rfp)) {
+                    fputs(chunk, stdout);
+                    fputs(chunk, fp);
+                }
+                fclose(rfp);
+            }
+            DeleteFileA(tfile);
         }
     } else {
         printf("Entering interactive script recording. Type 'exit' to finish.\n");
@@ -797,9 +867,9 @@ int cmd_ncal(Shell *self, int argc, char **argv) {
 
     time_t t = time(NULL);
     struct tm *now = localtime(&t);
-    int cur_year = now->tm_year + 1900;
-    int cur_month = now->tm_mon + 1;
-    int cur_day = now->tm_mday;
+    int cur_year = now ? (now->tm_year + 1900) : 1970;
+    int cur_month = now ? (now->tm_mon + 1) : 1;
+    int cur_day = now ? now->tm_mday : 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-j") == 0) show_julian = true;
@@ -817,6 +887,10 @@ int cmd_ncal(Shell *self, int argc, char **argv) {
     }
     if (target_year == 0) target_year = cur_year;
     if (target_month == 0) target_month = cur_month;
+    if (target_month < 1 || target_month > 12) {
+        fprintf(stderr, "ncal: month %d not in range 1..12\n", target_month);
+        return 1;
+    }
 
     if (show_easter) {
         int y = target_year;
@@ -850,7 +924,10 @@ int cmd_ncal(Shell *self, int argc, char **argv) {
     first_tm.tm_year = target_year - 1900;
     first_tm.tm_mon = target_month - 1;
     first_tm.tm_mday = 1;
-    mktime(&first_tm);
+    if (mktime(&first_tm) == (time_t)-1) {
+        fprintf(stderr, "ncal: date out of range\n");
+        return 1;
+    }
     int start_wday = (first_tm.tm_wday + 6) % 7;
 
     int days_in_month = 31;
@@ -1007,7 +1084,8 @@ int cmd_units(Shell *self, int argc, char **argv) {
     }
 
     double res = (val * u1->scale_to_base) / u2->scale_to_base;
-    printf("\t* %g\n\t/ %g\n", res, 1.0 / res);
+    if (res == 0.0) printf("\t* %g\n\t/ inf\n", res);
+    else printf("\t* %g\n\t/ %g\n", res, 1.0 / res);
     fflush(stdout);
     return 0;
 }
@@ -1188,7 +1266,7 @@ static int fuser_probe_file(const char *target_file, bool kill_proc, int sig,
                         }
                     }
 
-                    if (kill_proc) {
+                    if (kill_proc && pid != GetCurrentProcessId()) {
                         HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
                         if (hProc) {
                             TerminateProcess(hProc, (UINT)sig);
@@ -1302,7 +1380,8 @@ int cmd_leave(Shell *self, int argc, char **argv) {
 
     /* Background sleep or countdown */
     if (wait_minutes > 5) {
-        Sleep((wait_minutes - 5) * 60 * 1000);
+        DWORD m_wait = (wait_minutes - 5 > 35000) ? 35000UL * 60000UL : (DWORD)(wait_minutes - 5) * 60000UL;
+        Sleep(m_wait);
         printf("\x07\nYou have to leave in 5 minutes\n");
         fflush(stdout);
         Sleep(4 * 60 * 1000);
@@ -1401,6 +1480,7 @@ int cmd_deroff(Shell *self, int argc, char **argv) {
             /* Strip \fB, \fI, \fR, etc. */
             for (int i = 0; line[i]; i++) {
                 if (line[i] == '\\' && line[i + 1] == 'f') {
+                    if (line[i + 2] == '\0') break;
                     i += 2; /* skip \fX */
                 } else {
                     putchar(line[i]);
@@ -1507,6 +1587,11 @@ int cmd_chop(Shell *self, int argc, char **argv) {
         }
     }
 
+    if (chunk_size == 0) {
+        fprintf(stderr, "chop: chunk size must be positive\n");
+        return 1;
+    }
+
     FILE *fp = stdin;
     if (in_file) {
         fp = fopen(in_file, "rb");
@@ -1524,20 +1609,28 @@ int cmd_chop(Shell *self, int argc, char **argv) {
 
     int part = 0;
     size_t n;
+    int rc = 0;
     while ((n = fread(buf, 1, chunk_size, fp)) > 0) {
         char part_name[MAX_PATH];
         snprintf(part_name, sizeof(part_name), "%s%02d", prefix, part++);
         FILE *out_fp = fopen(part_name, "wb");
-        if (out_fp) {
-            fwrite(buf, 1, n, out_fp);
-            fclose(out_fp);
+        if (!out_fp) {
+            fprintf(stderr, "chop: %s: Cannot open output file\n", part_name);
+            rc = 1;
+            break;
+        }
+        if (fwrite(buf, 1, n, out_fp) != n || fclose(out_fp) != 0) {
+            fprintf(stderr, "chop: %s: Write error\n", part_name);
+            rc = 1;
+            break;
         }
     }
+    if (ferror(fp)) rc = 1;
 
     free(buf);
     if (fp != stdin) fclose(fp);
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 /* ========================================================================= */
@@ -1605,9 +1698,9 @@ static bool sig_read_file_bytes(const char *path, uint8_t **out_buf, size_t *out
     path_to_win32(path, win_path, sizeof(win_path));
     FILE *f = fopen(win_path, "rb");
     if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return false; }
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long long sz = _ftelli64(f);
+    if (sz < 0 || (unsigned long long)sz > SIZE_MAX - 1) { fclose(f); return false; }
     rewind(f);
     uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); return false; }
@@ -1629,9 +1722,13 @@ static bool sig_read_b64_record(const char *path, uint8_t *out, size_t expected_
     bool ok = (fgets(line1, sizeof(line1), f) != NULL &&
                fgets(line2, sizeof(line2), f) != NULL);
     fclose(f);
-    if (!ok) return false;
-    if (strncmp(line1, "untrusted comment:", 18) != 0) return false;
-    return sig_b64_decode(line2, out, expected_len) && out[0] == 'E' && out[1] == 'd';
+    if (!ok || strncmp(line1, "untrusted comment:", 18) != 0) {
+        SecureZeroMemory(line2, sizeof(line2));
+        return false;
+    }
+    bool dec = sig_b64_decode(line2, out, expected_len) && out[0] == 'E' && out[1] == 'd';
+    SecureZeroMemory(line2, sizeof(line2));
+    return dec;
 }
 
 static bool sig_write_b64_record(const char *path, const char *comment,

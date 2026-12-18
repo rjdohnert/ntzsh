@@ -76,6 +76,8 @@ int cmd_ps(Shell *self, int argc, char **argv) {
 
             if (hProc) {
                 PROCESS_MEMORY_COUNTERS_EX pmc;
+                memset(&pmc, 0, sizeof(pmc));
+                pmc.cb = sizeof(pmc);
                 if (GetProcessMemoryInfo(hProc, (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
                     rss = pmc.WorkingSetSize / 1024ULL;
                     vsz = pmc.PrivateUsage / 1024ULL;
@@ -121,9 +123,13 @@ static const struct {
     { 2, "INT" },
     { 3, "QUIT" },
     { 9, "KILL" },
+    { 10, "USR1" },
+    { 12, "USR2" },
+    { 14, "ALRM" },
     { 15, "TERM" },
     { 17, "STOP" },
     { 19, "CONT" },
+    { 20, "CHLD" },
     { 0, NULL }
 };
 
@@ -162,18 +168,44 @@ int cmd_kill(Shell *self, int argc, char **argv) {
     if (strcmp(argv[idx], "-s") == 0 && idx + 1 < argc) {
         idx++;
         const char *sname = argv[idx++];
-        if (isdigit((unsigned char)sname[0])) sig = atoi(sname);
-        else {
+        if (isdigit((unsigned char)sname[0])) {
+            char *endp = NULL;
+            long val = strtol(sname, &endp, 10);
+            if (*endp != '\0' || val < 0 || val > 64) {
+                fprintf(stderr, "kill: unknown signal: %s\n", sname);
+                return 1;
+            }
+            sig = (int)val;
+        } else {
+            if (_strnicmp(sname, "SIG", 3) == 0) sname += 3;
+            bool found = false;
             for (int i = 0; g_bsd_signals[i].name; i++) {
-                if (_stricmp(sname, g_bsd_signals[i].name) == 0) { sig = g_bsd_signals[i].num; break; }
+                if (_stricmp(sname, g_bsd_signals[i].name) == 0) { sig = g_bsd_signals[i].num; found = true; break; }
+            }
+            if (!found) {
+                fprintf(stderr, "kill: unknown signal: %s\n", sname);
+                return 1;
             }
         }
     } else if (argv[idx][0] == '-' && argv[idx][1] != '\0') {
         const char *sname = argv[idx++] + 1;
-        if (isdigit((unsigned char)sname[0])) sig = atoi(sname);
-        else {
+        if (isdigit((unsigned char)sname[0])) {
+            char *endp = NULL;
+            long val = strtol(sname, &endp, 10);
+            if (*endp != '\0' || val < 0 || val > 64) {
+                fprintf(stderr, "kill: unknown signal: %s\n", sname);
+                return 1;
+            }
+            sig = (int)val;
+        } else {
+            if (_strnicmp(sname, "SIG", 3) == 0) sname += 3;
+            bool found = false;
             for (int i = 0; g_bsd_signals[i].name; i++) {
-                if (_stricmp(sname, g_bsd_signals[i].name) == 0) { sig = g_bsd_signals[i].num; break; }
+                if (_stricmp(sname, g_bsd_signals[i].name) == 0) { sig = g_bsd_signals[i].num; found = true; break; }
+            }
+            if (!found) {
+                fprintf(stderr, "kill: unknown signal: %s\n", sname);
+                return 1;
             }
         }
     }
@@ -187,7 +219,22 @@ int cmd_kill(Shell *self, int argc, char **argv) {
             continue;
         }
 
-        if (sig == 17) {
+        if (sig == 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!hProc) {
+                fprintf(stderr, "kill: (%lu) - No such process\n", pid);
+                ret = 1;
+                continue;
+            }
+            DWORD exit_code = 0;
+            BOOL ok = GetExitCodeProcess(hProc, &exit_code);
+            CloseHandle(hProc);
+            if (!ok || exit_code != STILL_ACTIVE) {
+                fprintf(stderr, "kill: (%lu) - No such process\n", pid);
+                ret = 1;
+            }
+            continue;
+        } else if (sig == 17) {
             /* SIGSTOP: suspend process */
             HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
             if (!hProc) {
@@ -203,6 +250,25 @@ int cmd_kill(Shell *self, int argc, char **argv) {
             }
             CloseHandle(hProc);
             continue;
+        } else if (self && pid == GetCurrentProcessId() && sig != 9 && sig != 17 && sig != 19) {
+            const char *trap_cmd = NULL;
+            if (sig == 1) trap_cmd = self->trap_hup;
+            else if (sig == 2) trap_cmd = self->trap_int;
+            else if (sig == 3) trap_cmd = self->trap_quit;
+            else if (sig == 10) trap_cmd = self->trap_usr1;
+            else if (sig == 12) trap_cmd = self->trap_usr2;
+            else if (sig == 14) trap_cmd = self->trap_alrm;
+            else if (sig == 15) trap_cmd = self->trap_term;
+            else if (sig == 20) trap_cmd = self->trap_chld;
+            if (trap_cmd) {
+                char *copy = _strdup(trap_cmd);
+                if (copy) {
+                    self->vptr->execute_line(self, copy);
+                    free(copy);
+                }
+                continue;
+            }
+            if (sig == 10 || sig == 12 || sig == 14 || sig == 20) continue;
         } else if (sig == 19) {
             /* SIGCONT: resume process */
             HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
@@ -528,7 +594,17 @@ int cmd_pkill(Shell *self, int argc, char **argv) {
     int killed = 0;
     for (int i = start_idx; i < end_idx; i++) {
         DWORD pid = matches[i].pid;
-        if (sig == 17) {
+        if (sig == 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                DWORD exit_code = 0;
+                if (GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE) {
+                    killed++;
+                }
+                CloseHandle(hProc);
+            }
+            continue;
+        } else if (sig == 17) {
             /* SIGSTOP */
             HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
             if (hProc) {
@@ -737,9 +813,9 @@ int cmd_time(Shell *self, int argc, char **argv) {
     if (idx >= argc) return 0;
 
     char cmdline[NTZSH_MAX_INPUT] = {0};
+    size_t clen = 0;
     for (int i = idx; i < argc; i++) {
-        strncat(cmdline, argv[i], sizeof(cmdline) - strlen(cmdline) - 1);
-        if (i < argc - 1) strncat(cmdline, " ", sizeof(cmdline) - strlen(cmdline) - 1);
+        if (!bsd_append_shell_arg(cmdline, sizeof(cmdline), &clen, argv[i], i > idx)) break;
     }
 
     LARGE_INTEGER freq, t_start, t_end;
@@ -818,7 +894,13 @@ int cmd_timeout(Shell *self, int argc, char **argv) {
                        "    /?                      Displays this help message.\n");
                 return 0;
             } else if (arg[0] != '/' && timeout_sec == -1) {
-                timeout_sec = atoi(arg);
+                char *endp = NULL;
+                double val = strtod(arg, &endp);
+                if (endp && (*endp == 'm' || *endp == 'M')) val *= 60.0;
+                else if (endp && (*endp == 'h' || *endp == 'H')) val *= 3600.0;
+                if (val > 99999.0) timeout_sec = 100000;
+                else if (val < -1.0) timeout_sec = -2;
+                else timeout_sec = (int)val;
             }
         }
 
@@ -874,9 +956,10 @@ int cmd_timeout(Shell *self, int argc, char **argv) {
     }
 
     int idx = 1;
-    if (strncmp(argv[idx], "-s", 2) == 0 || strncmp(argv[idx], "--signal", 8) == 0) {
+    if (strcmp(argv[idx], "-s") == 0 || strcmp(argv[idx], "--signal") == 0) {
+        idx += 2;
+    } else if (strncmp(argv[idx], "-s", 2) == 0 || strncmp(argv[idx], "--signal=", 9) == 0) {
         idx++;
-        if (idx < argc && argv[idx - 1][2] == '\0') idx++;
     }
 
     if (idx >= argc) return 1;
@@ -893,12 +976,14 @@ int cmd_timeout(Shell *self, int argc, char **argv) {
 
     if (idx >= argc) return 1;
 
-    DWORD timeout_ms = (DWORD)(sec * 1000.0);
+    if (!(sec >= 0.0 && sec <= 1e18)) sec = (sec > 1e18) ? 1e18 : 0.0;
+    double ms_d = sec * 1000.0;
+    DWORD timeout_ms = (ms_d >= (double)(INFINITE - 1)) ? (INFINITE - 1) : (DWORD)ms_d;
 
     char cmdline[NTZSH_MAX_INPUT] = {0};
+    size_t clen = 0;
     for (int i = idx; i < argc; i++) {
-        strncat(cmdline, argv[i], sizeof(cmdline) - strlen(cmdline) - 1);
-        if (i < argc - 1) strncat(cmdline, " ", sizeof(cmdline) - strlen(cmdline) - 1);
+        if (!bsd_append_shell_arg(cmdline, sizeof(cmdline), &clen, argv[i], i > idx)) break;
     }
 
     STARTUPINFOA si;
@@ -1005,7 +1090,7 @@ static int cmp_top_time_asc(const void *a, const void *b) {
 static int cmp_top_pid_asc(const void *a, const void *b) {
     const TopProcEntry *pa = (const TopProcEntry *)a;
     const TopProcEntry *pb = (const TopProcEntry *)b;
-    return (int)pa->pid - (int)pb->pid;
+    return (pa->pid > pb->pid) - (pa->pid < pb->pid);
 }
 
 static int cmp_top_pid_desc(const void *a, const void *b) {
@@ -1162,9 +1247,12 @@ int cmd_top(Shell *self, int argc, char **argv) {
                     CloseHandle(hProc);
                 }
                 if (prev_samples_count >= cap) {
-                    cap *= 2;
-                    PrevProcSample *n = (PrevProcSample *)realloc(prev_samples, cap * sizeof(PrevProcSample));
-                    if (n) prev_samples = n;
+                    size_t new_cap = cap * 2;
+                    PrevProcSample *n = (PrevProcSample *)realloc(prev_samples, new_cap * sizeof(PrevProcSample));
+                    if (n) {
+                        prev_samples = n;
+                        cap = new_cap;
+                    }
                 }
                 if (prev_samples_count < cap) {
                     prev_samples[prev_samples_count].pid = pe.th32ProcessID;
@@ -1292,11 +1380,17 @@ int cmd_top(Shell *self, int argc, char **argv) {
 
                     /* Record into entries */
                     if (entries_count >= entries_cap) {
-                        entries_cap *= 2;
-                        TopProcEntry *ne = (TopProcEntry *)realloc(entries, entries_cap * sizeof(TopProcEntry));
-                        if (ne) entries = ne;
-                        PrevProcSample *ns = (PrevProcSample *)realloc(new_samples, entries_cap * sizeof(PrevProcSample));
-                        if (ns) new_samples = ns;
+                        size_t new_cap = entries_cap * 2;
+                        TopProcEntry *ne = (TopProcEntry *)realloc(entries, new_cap * sizeof(TopProcEntry));
+                        PrevProcSample *ns = ne ? (PrevProcSample *)realloc(new_samples, new_cap * sizeof(PrevProcSample)) : NULL;
+                        if (ne && ns) {
+                            entries = ne;
+                            new_samples = ns;
+                            entries_cap = new_cap;
+                        } else {
+                            if (ne) entries = ne;
+                            if (ns) new_samples = ns;
+                        }
                     }
 
                     if (entries_count < entries_cap) {
@@ -1415,12 +1509,22 @@ int cmd_top(Shell *self, int argc, char **argv) {
             fflush(stdout);
         } else {
             /* Interactive mode: single-buffer atomic write to eliminate flicker and scrolling */
-            char frame_buf[65536];
+            const size_t frame_cap = 65536;
+            char *frame_buf = (char *)malloc(frame_cap);
+            if (!frame_buf) {
+                free(entries);
+                goto cleanup_top;
+            }
             int fpos = 0;
 
             #define TOP_APPEND(...) do { \
-                int _n = snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos, __VA_ARGS__); \
-                if (_n > 0) fpos += _n; \
+                if (fpos < (int)frame_cap - 1) { \
+                    int _n = snprintf(frame_buf + fpos, frame_cap - (size_t)fpos, __VA_ARGS__); \
+                    if (_n > 0) { \
+                        if (_n < (int)frame_cap - fpos) fpos += _n; \
+                        else fpos = (int)frame_cap - 1; \
+                    } \
+                } \
             } while (0)
 
             /* Line 1: Summary */
@@ -1501,6 +1605,7 @@ int cmd_top(Shell *self, int argc, char **argv) {
             /* Single atomic write of the entire frame to standard output */
             fwrite(frame_buf, 1, fpos, stdout);
             fflush(stdout);
+            free(frame_buf);
         }
 
         if (entries) free(entries);
@@ -1508,7 +1613,9 @@ int cmd_top(Shell *self, int argc, char **argv) {
         if (max_iterations > 0 && iteration >= max_iterations) break;
 
         /* Sleep and poll for keyboard input in chunks */
-        int sleep_ms = (int)(delay_sec * 1000.0);
+        double clamped_delay = delay_sec;
+        if (!(clamped_delay >= 0.0 && clamped_delay <= 86400.0)) clamped_delay = (clamped_delay < 0.0) ? 0.1 : 86400.0;
+        int sleep_ms = (int)(clamped_delay * 1000.0);
         if (sleep_ms < 50) sleep_ms = 50;
         int chunk_ms = 50;
         int elapsed_ms = 0;

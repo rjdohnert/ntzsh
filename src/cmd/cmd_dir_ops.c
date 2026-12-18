@@ -143,59 +143,61 @@ int cmd_rd(Shell *self, int argc, char **argv) {
 
     bool recurse = false;
     bool quiet = false;
-    const char *target = NULL;
+    int dir_count = 0;
+    int overall_rc = 0;
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '/') {
             char sw = (char)tolower((unsigned char)argv[i][1]);
             if (sw == 's') recurse = true;
             else if (sw == 'q') quiet = true;
         } else {
-            target = argv[i];
+            dir_count++;
         }
     }
 
-    if (!target) {
+    if (dir_count == 0) {
         printf("The syntax of the command is incorrect.\n");
         return 1;
     }
 
-    char win32_path[MAX_PATH];
-    path_to_win32(target, win32_path, sizeof(win32_path));
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '/') continue;
+        char win32_path[MAX_PATH];
+        path_to_win32(argv[i], win32_path, sizeof(win32_path));
 
-    DWORD attr = GetFileAttributesA(win32_path);
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        if (!quiet) printf("The system cannot find the file specified.\n");
-        return 1;
-    }
-
-    if (recurse) {
-        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
-            if (!quiet) printf("Access is denied.\n");
-            return 1;
+        DWORD attr = GetFileAttributesA(win32_path);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!quiet) printf("The system cannot find the file specified.\n");
+            overall_rc = 1;
+            continue;
         }
-        if (!remove_dir_tree(win32_path)) {
-            DWORD err = GetLastError();
-            if (err == ERROR_DIR_NOT_EMPTY) {
-                if (!quiet) printf("The directory is not empty.\n");
-            } else {
+        if (recurse) {
+            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
                 if (!quiet) printf("Access is denied.\n");
+                overall_rc = 1;
+                continue;
             }
-            return 1;
-        }
-    } else {
-        SetFileAttributesA(win32_path, FILE_ATTRIBUTE_NORMAL);
-        if (!RemoveDirectoryA(win32_path)) {
-            DWORD err = GetLastError();
-            if (err == ERROR_DIR_NOT_EMPTY) {
-                if (!quiet) printf("The directory is not empty.\n");
-            } else {
-                if (!quiet) printf("The system cannot find the file specified.\n");
+            if (!remove_dir_tree(win32_path)) {
+                DWORD err = GetLastError();
+                if (!quiet) {
+                    if (err == ERROR_DIR_NOT_EMPTY) printf("The directory is not empty.\n");
+                    else printf("Access is denied.\n");
+                }
+                overall_rc = 1;
             }
-            return 1;
+        } else {
+            SetFileAttributesA(win32_path, FILE_ATTRIBUTE_NORMAL);
+            if (!RemoveDirectoryA(win32_path)) {
+                DWORD err = GetLastError();
+                if (!quiet) {
+                    if (err == ERROR_DIR_NOT_EMPTY) printf("The directory is not empty.\n");
+                    else printf("The system cannot find the file specified.\n");
+                }
+                overall_rc = 1;
+            }
         }
     }
-
-    return 0;
+    return overall_rc;
 }
 
 bool is_cmd_builtin_name(const char *name) {

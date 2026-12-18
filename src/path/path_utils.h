@@ -36,4 +36,7 @@ int path_wide_to_utf8(const wchar_t *wide, char *utf8_out, size_t utf8_cap);
 /* Convert UTF-8 path (UNIX or Win32) directly to wide Win32 path. */
 bool path_to_win32_w(const char *in_path, wchar_t *wide_out, size_t wide_cap);
 
+/* Convert UTF-8 path to wide Win32 path with automatic \\?\ long-path prefix when >= MAX_PATH. */
+bool path_to_win32_long_w(const char *in_path, wchar_t *wide_out, size_t wide_cap);
+
 #endif /* NTZSH_PATH_UTILS_H */

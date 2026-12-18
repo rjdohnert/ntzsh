@@ -237,8 +237,15 @@ int utf8_display_width(const char *str, int byte_len, int strip_ansi) {
             i++;
             if (i < byte_len && str[i] == '[') {
                 i++;
-                while (i < byte_len && !isalpha((unsigned char)str[i]) && str[i] != 'm') i++;
+                while (i < byte_len && str[i] != '\0' && !isalpha((unsigned char)str[i]) && str[i] != 'm') i++;
                 if (i < byte_len) i++;
+            } else if (i < byte_len && str[i] == ']') {
+                i++;
+                while (i < byte_len && str[i] != '\0') {
+                    if (str[i] == '\x07') { i++; break; }
+                    if (str[i] == '\x1b' && i + 1 < byte_len && str[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
             }
             continue;
         }

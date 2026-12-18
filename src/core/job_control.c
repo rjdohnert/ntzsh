@@ -290,9 +290,10 @@ void job_mgr_update(JobManager *mgr) {
     update_current_previous(mgr);
 }
 
-void job_mgr_notify(JobManager *mgr) {
-    if (!mgr) return;
+int job_mgr_notify(JobManager *mgr) {
+    if (!mgr) return 0;
     job_mgr_update(mgr);
+    int done_count = 0;
 
     for (int i = 0; i < NTZSH_MAX_JOBS; i++) {
         Job *j = &mgr->jobs[i];
@@ -304,10 +305,12 @@ void job_mgr_notify(JobManager *mgr) {
                 printf("[%d]%c  Exit %-3d                %s\n", j->id, mark, j->exit_code, j->cmdline);
             }
             j->notified = true;
+            done_count++;
             job_mgr_remove(mgr, j->id);
         }
     }
     fflush(stdout);
+    return done_count;
 }
 
 Job *job_mgr_get_current(JobManager *mgr) {
@@ -352,8 +355,10 @@ Job *job_mgr_find(JobManager *mgr, const char *spec) {
     const char *num_p = (*spec == '%') ? spec + 1 : spec;
     if (isdigit((unsigned char)*num_p)) {
         int target_id = atoi(num_p);
-        for (int i = 0; i < NTZSH_MAX_JOBS; i++) {
-            if (mgr->jobs[i].id == target_id) return &mgr->jobs[i];
+        if (target_id > 0) {
+            for (int i = 0; i < NTZSH_MAX_JOBS; i++) {
+                if (mgr->jobs[i].id == target_id) return &mgr->jobs[i];
+            }
         }
     }
 
@@ -799,7 +804,7 @@ int job_mgr_wait_foreground(JobManager *mgr, HANDLE hProcess, HANDLE hThread, DW
         int jid = job_mgr_add(mgr, pid, hProcess, hThread, cmdline ? cmdline : "job");
         if (hJob) CloseHandle(hJob);
         if (jid > 0) {
-            for (int i = 0; i < mgr->count; i++) {
+            for (int i = 0; i < NTZSH_MAX_JOBS; i++) {
                 if (mgr->jobs[i].id == jid) {
                     mgr->jobs[i].state = JOB_STOPPED;
                     mgr->jobs[i].notified = true;

@@ -220,9 +220,11 @@ static void ls_print_dir(const char *dir_path, const LsOptions *opt, int depth) 
 
             /* Time formatting */
             FILETIME lft;
-            FileTimeToLocalFileTime(&e->mtime, &lft);
             SYSTEMTIME st;
-            FileTimeToSystemTime(&lft, &st);
+            memset(&st, 0, sizeof(st));
+            if (FileTimeToLocalFileTime(&e->mtime, &lft)) {
+                FileTimeToSystemTime(&lft, &st);
+            }
             static const char *months[] = { "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
             char time_str[32];
             snprintf(time_str, sizeof(time_str), "%s %2d %02d:%02d",
@@ -423,9 +425,11 @@ int cmd_ls(Shell *self, int argc, char **argv) {
                 if (se.is_exe) { mode[3] = 'x'; mode[6] = 'x'; mode[9] = 'x'; }
 
                 FILETIME lft;
-                FileTimeToLocalFileTime(&mtime, &lft);
                 SYSTEMTIME st;
-                FileTimeToSystemTime(&lft, &st);
+                memset(&st, 0, sizeof(st));
+                if (FileTimeToLocalFileTime(&mtime, &lft)) {
+                    FileTimeToSystemTime(&lft, &st);
+                }
                 static const char *months[] = { "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
                 char time_str[32];
                 snprintf(time_str, sizeof(time_str), "%s %2d %02d:%02d",
@@ -456,18 +460,14 @@ int cmd_ls(Shell *self, int argc, char **argv) {
 /* ========================================================================= */
 
 static bool bsd_fnmatch(const char *pat, const char *str, bool ignore_case) {
-    while (*pat) {
+    const char *star_pat = NULL;
+    const char *star_str = NULL;
+    while (*str) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
             if (!*pat) return true;
-            while (*str) {
-                if (bsd_fnmatch(pat, str, ignore_case)) return true;
-                str++;
-            }
-            return false;
-        } else if (*pat == '?') {
-            if (!*str) return false;
-            pat++; str++;
+            star_pat = pat;
+            star_str = str;
         } else {
             char cp = *pat;
             char cs = *str;
@@ -475,11 +475,18 @@ static bool bsd_fnmatch(const char *pat, const char *str, bool ignore_case) {
                 cp = (char)tolower((unsigned char)cp);
                 cs = (char)tolower((unsigned char)cs);
             }
-            if (cp != cs) return false;
-            pat++; str++;
+            if (*pat == '?' || cp == cs) {
+                pat++; str++;
+            } else if (star_pat) {
+                pat = star_pat;
+                str = ++star_str;
+            } else {
+                return false;
+            }
         }
     }
-    return *str == '\0';
+    while (*pat == '*') pat++;
+    return *pat == '\0';
 }
 
 bool bsd_append_shell_arg(char *dest, size_t dest_size, size_t *length,
@@ -497,13 +504,35 @@ typedef struct FindCriteria {
     bool delete_files;
     int exec_argc;
     char *exec_argv[32];
+    bool exec_plus;
+    char **batch_files;
+    int batch_count;
+    int batch_cap;
 } FindCriteria;
 
-static int find_recurse(Shell *self, const char *dir_path, const FindCriteria *crit, int depth) {
-    if (depth > crit->maxdepth) return 0;
-
+static bool find_is_dir_empty(const char *dir_path) {
     char search[MAX_PATH];
     snprintf(search, sizeof(search), "%s\\*.*", dir_path);
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind = FindFirstFileA(search, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+    bool empty = true;
+    do {
+        if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
+            empty = false;
+            break;
+        }
+    } while (FindNextFileA(hFind, &fd));
+    FindClose(hFind);
+    return empty;
+}
+
+static int find_recurse(Shell *self, const char *dir_path, FindCriteria *crit, int depth) {
+    if (depth > crit->maxdepth || depth > 64) return 0;
+
+    char search[MAX_PATH];
+    int sn = snprintf(search, sizeof(search), "%s\\*.*", dir_path);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return 0;
 
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search, &fd);
@@ -514,7 +543,8 @@ static int find_recurse(Shell *self, const char *dir_path, const FindCriteria *c
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
 
         char full[MAX_PATH];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, fd.cFileName);
+        int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, fd.cFileName);
+        if (fn <= 0 || fn >= (int)sizeof(full)) continue;
         bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         bool is_l = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
@@ -532,13 +562,32 @@ static int find_recurse(Shell *self, const char *dir_path, const FindCriteria *c
             }
         }
 
-        if (pass) {
-            if (crit->delete_files) {
-                BOOL deleted = is_d ? RemoveDirectoryA(full) : DeleteFileA(full);
-                if (!deleted) result = 1;
+        if (pass && crit->empty_only) {
+            if (is_d) {
+                if (!find_is_dir_empty(full)) pass = false;
+            } else {
+                if (fd.nFileSizeHigh != 0 || fd.nFileSizeLow != 0) pass = false;
+            }
+        }
+
+        if (pass && !crit->delete_files) {
+            if (crit->exec_argc > 0 && crit->exec_plus) {
+                if (crit->batch_count >= crit->batch_cap) {
+                    int ncap = crit->batch_cap ? crit->batch_cap * 2 : 64;
+                    char **nb = (char **)realloc(crit->batch_files, (size_t)ncap * sizeof(char *));
+                    if (nb) { crit->batch_files = nb; crit->batch_cap = ncap; }
+                }
+                if (crit->batch_count < crit->batch_cap) {
+                    char *dup = _strdup(full);
+                    if (dup) crit->batch_files[crit->batch_count++] = dup;
+                }
             } else if (crit->exec_argc > 0) {
                 char *exec_argv[34] = {0};
-                char expanded[32][MAX_PATH * 2];
+                char (*expanded)[MAX_PATH * 2] = calloc(32, sizeof(*expanded));
+                if (!expanded) {
+                    result = 1;
+                    continue;
+                }
                 int out_argc = 0;
                 bool replaced = false;
                 for (int a = 0; a < crit->exec_argc && out_argc < 32; a++) {
@@ -559,10 +608,12 @@ static int find_recurse(Shell *self, const char *dir_path, const FindCriteria *c
                     exec_argv[out_argc++] = expanded[a];
                     replaced = true;
                 }
-                if (out_argc == 0) continue;
-                if (!replaced && out_argc < 33) exec_argv[out_argc++] = (char *)full;
-                exec_argv[out_argc] = NULL;
-                if (shell_execute_argv(self, out_argc, exec_argv) != 0) result = 1;
+                if (out_argc > 0) {
+                    if (!replaced && out_argc < 33) exec_argv[out_argc++] = (char *)full;
+                    exec_argv[out_argc] = NULL;
+                    if (shell_execute_argv(self, out_argc, exec_argv) != 0) result = 1;
+                }
+                free(expanded);
             } else {
                 printf("%s\n", full);
             }
@@ -570,6 +621,10 @@ static int find_recurse(Shell *self, const char *dir_path, const FindCriteria *c
 
         if (is_d && !is_l) {
             if (find_recurse(self, full, crit, depth + 1) != 0) result = 1;
+        }
+        if (pass && crit->delete_files) {
+            BOOL deleted = is_d ? RemoveDirectoryA(full) : DeleteFileA(full);
+            if (!deleted) result = 1;
         }
     } while (FindNextFileA(hFind, &fd));
 
@@ -603,6 +658,8 @@ int cmd_find(Shell *self, int argc, char **argv) {
             crit.type_char = argv[++idx][0];
         } else if (strcmp(argv[idx], "-maxdepth") == 0 && idx + 1 < argc) {
             crit.maxdepth = atoi(argv[++idx]);
+            if (crit.maxdepth < 0) crit.maxdepth = 0;
+            if (crit.maxdepth > 64) crit.maxdepth = 64;
         } else if (strcmp(argv[idx], "-mindepth") == 0 && idx + 1 < argc) {
             crit.mindepth = atoi(argv[++idx]);
         } else if (strcmp(argv[idx], "-empty") == 0) {
@@ -621,6 +678,7 @@ int cmd_find(Shell *self, int argc, char **argv) {
                 crit.exec_argv[crit.exec_argc++] = argv[idx];
                 idx++;
             }
+            if (idx < argc && strcmp(argv[idx], "+") == 0) crit.exec_plus = true;
             if (crit.exec_argc == 0) {
                 fprintf(stderr, "find: missing -exec command\n");
                 return 1;
@@ -630,6 +688,22 @@ int cmd_find(Shell *self, int argc, char **argv) {
     }
 
     int result = find_recurse(self, start_path, &crit, 1);
+    if (crit.exec_plus && crit.batch_count > 0) {
+        int base_argc = crit.exec_argc;
+        if (base_argc > 0 && strcmp(crit.exec_argv[base_argc - 1], "{}") == 0) base_argc--;
+        int pos = 0;
+        while (pos < crit.batch_count) {
+            char *run_argv[96] = {0};
+            int run_argc = 0;
+            for (int a = 0; a < base_argc && run_argc < 32; a++) run_argv[run_argc++] = crit.exec_argv[a];
+            while (pos < crit.batch_count && run_argc < 95) {
+                run_argv[run_argc++] = crit.batch_files[pos++];
+            }
+            if (shell_execute_argv(self, run_argc, run_argv) != 0) result = 1;
+        }
+    }
+    for (int i = 0; i < crit.batch_count; i++) free(crit.batch_files[i]);
+    free(crit.batch_files);
     fflush(stdout);
     return result;
 }
@@ -669,13 +743,18 @@ int cmd_xargs(Shell *self, int argc, char **argv) {
     while (scanf("%511s", arg_item) == 1) {
         if (replace_str[0] != '\0') {
             char *single_argv[65] = {0};
-            char expanded[64][1024];
+            char (*expanded)[1024] = calloc(64, sizeof(*expanded));
+            if (!expanded) return 1;
             bool replaced = false;
+            bool arg_err = false;
             for (int a = 0; a < base_argc && a < 64; a++) {
                 const char *found = strstr(base_argv[a], replace_str);
                 if (found) {
                     size_t prefix = (size_t)(found - base_argv[a]);
-                    if (prefix + strlen(arg_item) + strlen(found + strlen(replace_str)) + 1 >= sizeof(expanded[a])) return 1;
+                    if (prefix + strlen(arg_item) + strlen(found + strlen(replace_str)) + 1 >= sizeof(expanded[a])) {
+                        arg_err = true;
+                        break;
+                    }
                     snprintf(expanded[a], sizeof(expanded[a]), "%.*s%s%s",
                              (int)prefix, base_argv[a], arg_item,
                              found + strlen(replace_str));
@@ -685,9 +764,14 @@ int cmd_xargs(Shell *self, int argc, char **argv) {
                     single_argv[a] = base_argv[a];
                 }
             }
+            if (arg_err) {
+                free(expanded);
+                return 1;
+            }
             int single_argc = base_argc;
             if (!replaced && single_argc < 64) single_argv[single_argc++] = arg_item;
             if (shell_execute_argv(self, single_argc, single_argv) != 0) result = 1;
+            free(expanded);
             continue;
         }
 
@@ -726,11 +810,17 @@ int cmd_basename(Shell *self, int argc, char **argv) {
         fprintf(stderr, "usage: basename string [suffix]\n");
         return 1;
     }
-    const char *p = argv[1];
-    const char *last = strrchr(p, '/');
-    const char *last_bs = strrchr(p, '\\');
+    char path_buf[MAX_PATH];
+    strncpy(path_buf, argv[1], sizeof(path_buf) - 1);
+    path_buf[sizeof(path_buf) - 1] = '\0';
+    size_t plen = strlen(path_buf);
+    while (plen > 1 && (path_buf[plen - 1] == '/' || path_buf[plen - 1] == '\\')) {
+        path_buf[--plen] = '\0';
+    }
+    const char *last = strrchr(path_buf, '/');
+    const char *last_bs = strrchr(path_buf, '\\');
     if (last_bs && (!last || last_bs > last)) last = last_bs;
-    const char *name = last ? last + 1 : p;
+    const char *name = (last && plen > 1) ? last + 1 : path_buf;
 
     char out[MAX_PATH];
     strncpy(out, name, sizeof(out) - 1);
@@ -757,7 +847,14 @@ int cmd_dirname(Shell *self, int argc, char **argv) {
         return 0;
     }
     for (int i = 1; i < argc; i++) {
-        const char *p = argv[i];
+        char path_buf[MAX_PATH];
+        strncpy(path_buf, argv[i], sizeof(path_buf) - 1);
+        path_buf[sizeof(path_buf) - 1] = '\0';
+        size_t plen = strlen(path_buf);
+        while (plen > 1 && (path_buf[plen - 1] == '/' || path_buf[plen - 1] == '\\')) {
+            path_buf[--plen] = '\0';
+        }
+        const char *p = path_buf;
         const char *last = strrchr(p, '/');
         const char *last_bs = strrchr(p, '\\');
         if (last_bs && (!last || last_bs > last)) last = last_bs;
@@ -767,8 +864,9 @@ int cmd_dirname(Shell *self, int argc, char **argv) {
             printf("/\n");
         } else {
             char dir[MAX_PATH];
-            size_t dlen = last - p;
-            strncpy(dir, p, dlen);
+            size_t dlen = (size_t)(last - p);
+            if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+            memcpy(dir, p, dlen);
             dir[dlen] = '\0';
             printf("%s\n", dir);
         }
@@ -996,7 +1094,8 @@ int cmd_readlink(Shell *self, int argc, char **argv) {
                         ? rdb->MountPointReparseBuffer.PrintNameLength
                         : rdb->MountPointReparseBuffer.SubstituteNameLength;
                 }
-                if (pbuf && len > 0) {
+                if (pbuf && len > 0 && (const BYTE *)pbuf >= rdbuf &&
+                    (size_t)((const BYTE *)pbuf - rdbuf) + (size_t)off + (size_t)len <= (size_t)bytes) {
                     wchar_t out_w[MAX_PATH];
                     size_t wchars = (size_t)(len / sizeof(WCHAR));
                     if (wchars >= MAX_PATH) wchars = MAX_PATH - 1;
@@ -1059,7 +1158,9 @@ static unsigned long long du_calc(const char *dir, bool human, int depth, int ma
         char sub[MAX_PATH];
         snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            total += du_calc(sub, human, depth + 1, max_d);
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                total += du_calc(sub, human, depth + 1, max_d);
+            }
         } else {
             total += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
         }
@@ -1085,7 +1186,11 @@ int cmd_du(Shell *self, int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0) human = true;
         else if (strcmp(argv[i], "-s") == 0) max_depth = 0;
-        else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) max_depth = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+            max_depth = atoi(argv[++i]);
+            if (max_depth < 0) max_depth = 0;
+            if (max_depth > 64) max_depth = 64;
+        }
         else if (argv[i][0] != '-') target = argv[i];
     }
 

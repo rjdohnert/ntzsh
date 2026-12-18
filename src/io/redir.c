@@ -15,6 +15,7 @@ static char *s_pending_heredoc = NULL;
 static size_t s_pending_heredoc_len = 0;
 static size_t s_pending_heredoc_cap = 0;
 static bool s_has_pending_heredoc = false;
+static bool s_pending_heredoc_quoted = false;
 
 void redir_clear_pending_heredoc(void) {
     free(s_pending_heredoc);
@@ -22,6 +23,15 @@ void redir_clear_pending_heredoc(void) {
     s_pending_heredoc_len = 0;
     s_pending_heredoc_cap = 0;
     s_has_pending_heredoc = false;
+    s_pending_heredoc_quoted = false;
+}
+
+void redir_set_pending_heredoc_quoted(bool quoted) {
+    s_pending_heredoc_quoted = quoted;
+}
+
+bool redir_get_pending_heredoc_quoted(void) {
+    return s_pending_heredoc_quoted;
 }
 
 void redir_set_pending_heredoc(const char *content) {
@@ -41,8 +51,13 @@ void redir_append_pending_heredoc(const char *line, bool add_newline) {
     size_t llen = strlen(line);
     size_t extra = llen + (add_newline ? 1 : 0);
     if (s_pending_heredoc_len + extra + 1 > s_pending_heredoc_cap) {
-        size_t new_cap = s_pending_heredoc_cap ? s_pending_heredoc_cap * 2 : 1024;
-        while (new_cap < s_pending_heredoc_len + extra + 1) new_cap *= 2;
+        size_t needed = s_pending_heredoc_len + extra + 1;
+        if (needed < s_pending_heredoc_len) return; /* size_t overflow */
+        size_t new_cap = s_pending_heredoc_cap ? s_pending_heredoc_cap : 1024;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2) { new_cap = needed; break; }
+            new_cap *= 2;
+        }
         char *grown = (char *)realloc(s_pending_heredoc, new_cap);
         if (!grown) return;
         s_pending_heredoc = grown;
@@ -62,15 +77,31 @@ void redir_info_free(RedirInfo *info) {
     free(info->heredoc_content);
     info->heredoc_content = NULL;
     info->heredoc_len = 0;
+    info->heredoc_cap = 0;
 }
 
 static bool redir_append_heredoc_content(RedirInfo *info, const char *str, bool add_newline) {
     if (!info || !str) return false;
+    const size_t max_heredoc = 16u * 1024u * 1024u;
     size_t slen = strlen(str);
     size_t extra = slen + (add_newline ? 1 : 0);
-    char *grown = (char *)realloc(info->heredoc_content, info->heredoc_len + extra + 1);
-    if (!grown) return false;
-    info->heredoc_content = grown;
+    if (extra > SIZE_MAX - info->heredoc_len - 1) return false;
+    size_t needed = info->heredoc_len + extra + 1;
+    if (needed > max_heredoc) return false;
+    if (needed > info->heredoc_cap) {
+        size_t new_cap = info->heredoc_cap ? info->heredoc_cap : 256;
+        while (new_cap < needed) {
+            if (new_cap > max_heredoc / 2) {
+                new_cap = max_heredoc;
+                break;
+            }
+            new_cap *= 2;
+        }
+        char *grown = (char *)realloc(info->heredoc_content, new_cap);
+        if (!grown) return false;
+        info->heredoc_content = grown;
+        info->heredoc_cap = new_cap;
+    }
     memcpy(info->heredoc_content + info->heredoc_len, str, slen);
     info->heredoc_len += slen;
     if (add_newline) {
@@ -156,6 +187,10 @@ static bool is_virtual_dev_path(const char *p) {
             _strnicmp(p, "/dev/fd/", 8) == 0);
 }
 
+static void redir_noop_invalid_param(const wchar_t *expr, const wchar_t *func, const wchar_t *file, unsigned int line, uintptr_t reserved) {
+    (void)expr; (void)func; (void)file; (void)line; (void)reserved;
+}
+
 static HANDLE open_virtual_dev_handle(const char *p, bool is_write) {
     if (!p) return NULL;
     if (_stricmp(p, "/dev/urandom") == 0 || _stricmp(p, "/dev/random") == 0) {
@@ -190,8 +225,14 @@ static HANDLE open_virtual_dev_handle(const char *p, bool is_write) {
     else if (_stricmp(p, "/dev/stdout") == 0) src_h = GetStdHandle(STD_OUTPUT_HANDLE);
     else if (_stricmp(p, "/dev/stderr") == 0) src_h = GetStdHandle(STD_ERROR_HANDLE);
     else if (_strnicmp(p, "/dev/fd/", 8) == 0) {
-        int fd = atoi(p + 8);
-        if (fd >= 0) src_h = (HANDLE)_get_osfhandle(fd);
+        char *endp = NULL;
+        long fd = strtol(p + 8, &endp, 10);
+        if (p[8] != '\0' && endp && *endp == '\0' && fd >= 0 && fd <= INT_MAX) {
+            _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+            intptr_t osf = _get_osfhandle((int)fd);
+            _set_thread_local_invalid_parameter_handler(prev);
+            src_h = (osf != -1) ? (HANDLE)osf : INVALID_HANDLE_VALUE;
+        }
     }
     if (src_h == INVALID_HANDLE_VALUE || src_h == NULL) return NULL;
     HANDLE dup = NULL;
@@ -258,14 +299,18 @@ void redir_preprocess(const char *in, char *out, size_t max_len) {
             continue;
         }
 
-        /* Check for 2>&1 or 1>&2 */
-        if ((src[0] == '2' && src[1] == '>' && src[2] == '&' && src[3] == '1') ||
-            (src[0] == '1' && src[1] == '>' && src[2] == '&' && src[3] == '2')) {
+        /* Check for [n]>&m, [n]<&m, [n]>&-, [n]<&- */
+        if (isdigit((unsigned char)src[0]) && (src[1] == '>' || src[1] == '<') && src[2] == '&' &&
+            (isdigit((unsigned char)src[3]) || src[3] == '-')) {
             if (dst > out && *(dst - 1) != ' ' && *(dst - 1) != '\t' && dst < end) *dst++ = ' ';
-            if (dst < end) *dst++ = *src++;
-            if (dst < end) *dst++ = *src++;
-            if (dst < end) *dst++ = *src++;
-            if (dst < end) *dst++ = *src++;
+            for (int c = 0; c < 4 && dst < end; c++) *dst++ = *src++;
+            if (dst < end && *src != ' ' && *src != '\t' && *src != '\0') *dst++ = ' ';
+            continue;
+        }
+        if ((src[0] == '>' || src[0] == '<') && src[1] == '&' &&
+            (isdigit((unsigned char)src[2]) || src[2] == '-')) {
+            if (dst > out && *(dst - 1) != ' ' && *(dst - 1) != '\t' && dst < end) *dst++ = ' ';
+            for (int c = 0; c < 3 && dst < end; c++) *dst++ = *src++;
             if (dst < end && *src != ' ' && *src != '\t' && *src != '\0') *dst++ = ' ';
             continue;
         }
@@ -289,8 +334,10 @@ void redir_preprocess(const char *in, char *out, size_t max_len) {
             continue;
         }
 
-        /* Check for 2>> or 1>> */
-        if ((src[0] == '2' || src[0] == '1') && src[1] == '>' && src[2] == '>') {
+        /* Check for n>> or n>| or n<> */
+        if (isdigit((unsigned char)src[0]) &&
+            ((src[1] == '>' && (src[2] == '>' || src[2] == '|')) ||
+             (src[1] == '<' && src[2] == '>'))) {
             if (dst > out && *(dst - 1) != ' ' && *(dst - 1) != '\t' && dst < end) *dst++ = ' ';
             if (dst < end) *dst++ = *src++;
             if (dst < end) *dst++ = *src++;
@@ -299,8 +346,8 @@ void redir_preprocess(const char *in, char *out, size_t max_len) {
             continue;
         }
 
-        /* Check for 2> or 1> or 0< */
-        if ((src[0] == '2' && src[1] == '>') || (src[0] == '1' && src[1] == '>') || (src[0] == '0' && src[1] == '<')) {
+        /* Check for n> or n< */
+        if (isdigit((unsigned char)src[0]) && (src[1] == '>' || src[1] == '<')) {
             if (dst > out && *(dst - 1) != ' ' && *(dst - 1) != '\t' && dst < end) *dst++ = ' ';
             if (dst < end) *dst++ = *src++;
             if (dst < end) *dst++ = *src++;
@@ -308,8 +355,9 @@ void redir_preprocess(const char *in, char *out, size_t max_len) {
             continue;
         }
 
-        /* Check for >> */
-        if (src[0] == '>' && src[1] == '>') {
+        /* Check for >|, <>, or >> */
+        if ((src[0] == '>' && (src[1] == '>' || src[1] == '|')) ||
+            (src[0] == '<' && src[1] == '>')) {
             if (dst > out && *(dst - 1) != ' ' && *(dst - 1) != '\t' && dst < end) *dst++ = ' ';
             if (dst < end) *dst++ = *src++;
             if (dst < end) *dst++ = *src++;
@@ -373,30 +421,94 @@ bool redir_extract(int *argc_ptr, char **argv, RedirInfo *info) {
 
         if (strcmp(tok, "2>&1") == 0) {
             info->stderr_to_stdout = true;
+            if (info->extra_fd_count < 32) {
+                FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                memset(fr, 0, sizeof(*fr));
+                fr->target_fd = 2;
+                fr->kind = FD_REDIR_DUP;
+                fr->src_fd = 1;
+                info->has_ordered_fds = true;
+            }
             for (int k = i; k < argc; k++) argv[k] = argv[k + 1];
             argc--;
             continue;
         }
         if (strcmp(tok, "1>&2") == 0) {
             info->stdout_to_stderr = true;
+            if (info->extra_fd_count < 32) {
+                FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                memset(fr, 0, sizeof(*fr));
+                fr->target_fd = 1;
+                fr->kind = FD_REDIR_DUP;
+                fr->src_fd = 2;
+                info->has_ordered_fds = true;
+            }
             for (int k = i; k < argc; k++) argv[k] = argv[k + 1];
             argc--;
             continue;
         }
 
+        /* Check [n]>&m, [n]<&m, [n]>&-, [n]<&- */
+        {
+            const char *p = tok;
+            int tfd = -1;
+            if (isdigit((unsigned char)*p)) { tfd = *p - '0'; p++; }
+            if ((p[0] == '>' || p[0] == '<') && p[1] == '&' &&
+                (isdigit((unsigned char)p[2]) || p[2] == '-') && p[3] == '\0') {
+                if (tfd < 0) tfd = (p[0] == '>') ? 1 : 0;
+                if (info->extra_fd_count < 32) {
+                    FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                    memset(fr, 0, sizeof(*fr));
+                    fr->target_fd = tfd;
+                    if (p[2] == '-') {
+                        fr->kind = FD_REDIR_CLOSE;
+                    } else {
+                        fr->kind = FD_REDIR_DUP;
+                        fr->src_fd = p[2] - '0';
+                    }
+                    info->has_ordered_fds = true;
+                }
+                for (int k = i; k < argc; k++) argv[k] = argv[k + 1];
+                argc--;
+                continue;
+            }
+        }
+
         bool is_herestring = (strcmp(tok, "<<<") == 0);
         bool is_heredoc = (strcmp(tok, "<<") == 0 || strcmp(tok, "<<-") == 0);
-        bool is_stdout = (strcmp(tok, ">") == 0 || strcmp(tok, "1>") == 0);
+        bool is_stdout_clobber = (strcmp(tok, ">|") == 0 || strcmp(tok, "1>|") == 0);
+        bool is_stdout = (strcmp(tok, ">") == 0 || strcmp(tok, "1>") == 0 || is_stdout_clobber);
         bool is_stdout_app = (strcmp(tok, ">>") == 0 || strcmp(tok, "1>>") == 0);
         bool is_stdin = (strcmp(tok, "<") == 0 || strcmp(tok, "0<") == 0);
-        bool is_stderr = (strcmp(tok, "2>") == 0);
+        bool is_stderr = (strcmp(tok, "2>") == 0 || strcmp(tok, "2>|") == 0);
         bool is_stderr_app = (strcmp(tok, "2>>") == 0);
         bool is_all = (strcmp(tok, "&>") == 0 || strcmp(tok, ">&") == 0);
         bool is_all_app = (strcmp(tok, "&>>") == 0);
 
-        if (is_herestring || is_heredoc || is_stdout || is_stdout_app || is_stdin || is_stderr || is_stderr_app || is_all || is_all_app) {
+        int custom_fd = -1;
+        bool custom_read = false, custom_write = false, custom_app = false, custom_clob = false;
+        if (!is_herestring && !is_heredoc && !is_stdout && !is_stdout_app && !is_stdin &&
+            !is_stderr && !is_stderr_app && !is_all && !is_all_app) {
+            const char *p = tok;
+            int tfd = -1;
+            if (isdigit((unsigned char)*p)) { tfd = *p - '0'; p++; }
+            if (strcmp(p, "<>") == 0) {
+                custom_fd = (tfd >= 0) ? tfd : 0;
+                custom_read = true; custom_write = true;
+            } else if (tfd >= 3 && (strcmp(p, ">") == 0 || strcmp(p, ">|") == 0)) {
+                custom_fd = tfd; custom_write = true; custom_clob = (p[1] == '|');
+            } else if (tfd >= 3 && strcmp(p, ">>") == 0) {
+                custom_fd = tfd; custom_write = true; custom_app = true;
+            } else if (tfd >= 3 && strcmp(p, "<") == 0) {
+                custom_fd = tfd; custom_read = true;
+            }
+        }
+
+        if (is_herestring || is_heredoc || is_stdout || is_stdout_app || is_stdin ||
+            is_stderr || is_stderr_app || is_all || is_all_app || custom_fd >= 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "ntzsh: parse error near `\\n`\n");
+                redir_info_free(info);
                 return false;
             }
 
@@ -420,11 +532,14 @@ bool redir_extract(int *argc_ptr, char **argv, RedirInfo *info) {
                     s_pending_heredoc_cap = 0;
                     s_has_pending_heredoc = false;
                     info->has_heredoc = true;
+                    info->heredoc_quoted = s_pending_heredoc_quoted;
+                    s_pending_heredoc_quoted = false;
                 } else {
                     /* Read interactively from stdin */
                     char delim[128];
                     strncpy(delim, argv[i + 1], sizeof(delim) - 1);
                     delim[sizeof(delim) - 1] = '\0';
+                    bool was_quoted = (strchr(delim, '\'') != NULL || strchr(delim, '"') != NULL || strchr(delim, '\\') != NULL);
                     if (delim[0] == '"' || delim[0] == '\'') {
                         size_t dlen = strlen(delim);
                         if (dlen > 1 && delim[dlen - 1] == delim[0]) {
@@ -432,6 +547,7 @@ bool redir_extract(int *argc_ptr, char **argv, RedirInfo *info) {
                             memmove(delim, delim + 1, dlen);
                         }
                     }
+                    info->heredoc_quoted = was_quoted;
                     bool strip_tabs = (strcmp(tok, "<<-") == 0);
                     free(info->heredoc_content);
                     info->heredoc_content = _strdup("");
@@ -471,22 +587,82 @@ bool redir_extract(int *argc_ptr, char **argv, RedirInfo *info) {
                     path_to_win32(argv[i + 1], target_win32, sizeof(target_win32));
                 }
 
-                if (is_stdout || is_stdout_app) {
+                if (custom_fd >= 0) {
+                    if (info->extra_fd_count < 32) {
+                        FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr, 0, sizeof(*fr));
+                        fr->target_fd = custom_fd;
+                        fr->kind = FD_REDIR_OPEN;
+                        fr->is_read = custom_read;
+                        fr->is_write = custom_write;
+                        fr->append = custom_app;
+                        fr->clobber = custom_clob;
+                        strncpy(fr->file, target_win32, sizeof(fr->file) - 1);
+                        info->has_ordered_fds = true;
+                    }
+                } else if (is_stdout || is_stdout_app) {
                     strncpy(info->stdout_file, target_win32, sizeof(info->stdout_file) - 1);
                     info->stdout_append = is_stdout_app;
+                    info->clobber_stdout = is_stdout_clobber;
                     info->has_stdout = true;
+                    if (info->extra_fd_count < 32) {
+                        FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr, 0, sizeof(*fr));
+                        fr->target_fd = 1;
+                        fr->kind = FD_REDIR_OPEN;
+                        fr->is_write = true;
+                        fr->append = is_stdout_app;
+                        fr->clobber = is_stdout_clobber;
+                        strncpy(fr->file, target_win32, sizeof(fr->file) - 1);
+                        info->has_ordered_fds = true;
+                    }
                 } else if (is_stdin) {
                     strncpy(info->stdin_file, target_win32, sizeof(info->stdin_file) - 1);
                     info->has_stdin = true;
+                    if (info->extra_fd_count < 32) {
+                        FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr, 0, sizeof(*fr));
+                        fr->target_fd = 0;
+                        fr->kind = FD_REDIR_OPEN;
+                        fr->is_read = true;
+                        strncpy(fr->file, target_win32, sizeof(fr->file) - 1);
+                        info->has_ordered_fds = true;
+                    }
                 } else if (is_stderr || is_stderr_app) {
                     strncpy(info->stderr_file, target_win32, sizeof(info->stderr_file) - 1);
                     info->stderr_append = is_stderr_app;
                     info->has_stderr = true;
+                    if (info->extra_fd_count < 32) {
+                        FdRedir *fr = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr, 0, sizeof(*fr));
+                        fr->target_fd = 2;
+                        fr->kind = FD_REDIR_OPEN;
+                        fr->is_write = true;
+                        fr->append = is_stderr_app;
+                        fr->clobber = (strcmp(tok, "2>|") == 0);
+                        strncpy(fr->file, target_win32, sizeof(fr->file) - 1);
+                        info->has_ordered_fds = true;
+                    }
                 } else if (is_all || is_all_app) {
                     strncpy(info->stdout_file, target_win32, sizeof(info->stdout_file) - 1);
                     info->stdout_append = is_all_app;
                     info->has_stdout = true;
                     info->stderr_to_stdout = true;
+                    if (info->extra_fd_count + 1 < 32) {
+                        FdRedir *fr1 = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr1, 0, sizeof(*fr1));
+                        fr1->target_fd = 1;
+                        fr1->kind = FD_REDIR_OPEN;
+                        fr1->is_write = true;
+                        fr1->append = is_all_app;
+                        strncpy(fr1->file, target_win32, sizeof(fr1->file) - 1);
+                        FdRedir *fr2 = &info->extra_fds[info->extra_fd_count++];
+                        memset(fr2, 0, sizeof(*fr2));
+                        fr2->target_fd = 2;
+                        fr2->kind = FD_REDIR_DUP;
+                        fr2->src_fd = 1;
+                        info->has_ordered_fds = true;
+                    }
                 }
             }
 
@@ -539,7 +715,79 @@ bool redir_apply_crt(const RedirInfo *info, RedirContext *ctx) {
             goto fail;
         }
         _close(fd);
-    } else if (info->has_stdin) {
+    }
+
+    if (info->has_ordered_fds) {
+        for (int ei = 0; ei < info->extra_fd_count; ei++) {
+            const FdRedir *fr = &info->extra_fds[ei];
+            if (fr->target_fd == 0 && info->has_heredoc) continue;
+            bool already_saved = false;
+            for (int si = 0; si < ctx->saved_extra_count; si++) {
+                if (ctx->saved_extra_targets[si] == fr->target_fd) { already_saved = true; break; }
+            }
+            if (!already_saved && ctx->saved_extra_count < 32) {
+                _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+                int saved = _dup(fr->target_fd);
+                _set_thread_local_invalid_parameter_handler(prev);
+                if (saved >= 0) {
+                    ctx->saved_extra_fds[ctx->saved_extra_count] = saved;
+                    ctx->saved_extra_targets[ctx->saved_extra_count] = fr->target_fd;
+                    ctx->saved_extra_count++;
+                }
+            }
+            if (fr->kind == FD_REDIR_CLOSE) {
+                _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+                _close(fr->target_fd);
+                _set_thread_local_invalid_parameter_handler(prev);
+            } else if (fr->kind == FD_REDIR_DUP) {
+                _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+                int drc = _dup2(fr->src_fd, fr->target_fd);
+                _set_thread_local_invalid_parameter_handler(prev);
+                if (drc != 0) {
+                    fprintf(stderr, "ntzsh: %d: bad file descriptor\n", fr->src_fd);
+                    goto fail;
+                }
+            } else {
+                if (fr->is_write && !fr->is_read && info->noclobber && !fr->append && !fr->clobber &&
+                    _stricmp(fr->file, "NUL") != 0 && !is_virtual_dev_path(fr->file)) {
+                    DWORD attr = GetFileAttributesA(fr->file);
+                    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                        fprintf(stderr, "ntzsh: cannot overwrite existing file: %s\n", fr->file);
+                        goto fail;
+                    }
+                }
+                int fd = -1;
+                if (is_virtual_dev_path(fr->file)) {
+                    HANDLE hv = open_virtual_dev_handle(fr->file, fr->is_write);
+                    if (hv) {
+                        fd = _open_osfhandle((intptr_t)hv, fr->is_write ? _O_WRONLY : _O_RDONLY);
+                        if (fd < 0) CloseHandle(hv);
+                    }
+                } else {
+                    int mode = 0;
+                    if (fr->is_read && fr->is_write) mode = _O_RDWR | _O_CREAT;
+                    else if (fr->is_write) mode = _O_WRONLY | _O_CREAT | (fr->append ? _O_APPEND : _O_TRUNC);
+                    else mode = _O_RDONLY;
+                    wchar_t wpath[NTZSH_MAX_PATH];
+                    if (path_utf8_to_wide(fr->file, wpath, NTZSH_MAX_PATH)) {
+                        fd = _wopen(wpath, mode, _S_IREAD | _S_IWRITE);
+                    }
+                }
+                if (fd < 0) {
+                    fprintf(stderr, "ntzsh: cannot open file: %s\n", fr->file);
+                    goto fail;
+                }
+                _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+                int drc = _dup2(fd, fr->target_fd);
+                _set_thread_local_invalid_parameter_handler(prev);
+                _close(fd);
+                if (drc != 0) goto fail;
+            }
+        }
+        return true;
+    }
+
+    if (info->has_stdin) {
         int fd = -1;
         if (is_virtual_dev_path(info->stdin_file)) {
             HANDLE hv = open_virtual_dev_handle(info->stdin_file, false);
@@ -571,6 +819,14 @@ bool redir_apply_crt(const RedirInfo *info, RedirContext *ctx) {
     }
 
     if (info->has_stdout) {
+        if (info->noclobber && !info->stdout_append && !info->clobber_stdout &&
+            _stricmp(info->stdout_file, "NUL") != 0 && !is_virtual_dev_path(info->stdout_file)) {
+            DWORD attr = GetFileAttributesA(info->stdout_file);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                fprintf(stderr, "ntzsh: cannot overwrite existing file: %s\n", info->stdout_file);
+                goto fail;
+            }
+        }
         int mode = _O_WRONLY | _O_CREAT | (info->stdout_append ? _O_APPEND : _O_TRUNC);
         int fd = -1;
         if (is_virtual_dev_path(info->stdout_file)) {
@@ -648,6 +904,50 @@ bool redir_apply_crt(const RedirInfo *info, RedirContext *ctx) {
         if (_dup2(_fileno(stderr), _fileno(stdout)) != 0) goto fail;
     }
 
+    for (int ei = 0; ei < info->extra_fd_count; ei++) {
+        const FdRedir *fr = &info->extra_fds[ei];
+        _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+        int saved = _dup(fr->target_fd);
+        _set_thread_local_invalid_parameter_handler(prev);
+        if (saved >= 0 && ctx->saved_extra_count < 16) {
+            ctx->saved_extra_fds[ctx->saved_extra_count] = saved;
+            ctx->saved_extra_targets[ctx->saved_extra_count] = fr->target_fd;
+            ctx->saved_extra_count++;
+        }
+        if (fr->kind == FD_REDIR_CLOSE) {
+            prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+            _close(fr->target_fd);
+            _set_thread_local_invalid_parameter_handler(prev);
+        } else if (fr->kind == FD_REDIR_DUP) {
+            prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+            int drc = _dup2(fr->src_fd, fr->target_fd);
+            _set_thread_local_invalid_parameter_handler(prev);
+            if (drc != 0) {
+                fprintf(stderr, "ntzsh: %d: bad file descriptor\n", fr->src_fd);
+                goto fail;
+            }
+        } else {
+            int mode = 0;
+            if (fr->is_read && fr->is_write) mode = _O_RDWR | _O_CREAT;
+            else if (fr->is_write) mode = _O_WRONLY | _O_CREAT | (fr->append ? _O_APPEND : _O_TRUNC);
+            else mode = _O_RDONLY;
+            int fd = -1;
+            wchar_t wpath[NTZSH_MAX_PATH];
+            if (path_utf8_to_wide(fr->file, wpath, NTZSH_MAX_PATH)) {
+                fd = _wopen(wpath, mode, _S_IREAD | _S_IWRITE);
+            }
+            if (fd < 0) {
+                fprintf(stderr, "ntzsh: cannot open file: %s\n", fr->file);
+                goto fail;
+            }
+            prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+            int drc = _dup2(fd, fr->target_fd);
+            _set_thread_local_invalid_parameter_handler(prev);
+            _close(fd);
+            if (drc != 0) goto fail;
+        }
+    }
+
     return true;
 
 fail:
@@ -685,6 +985,14 @@ void redir_restore_crt(RedirContext *ctx) {
             setvbuf(stderr, NULL, _IONBF, 0);
         }
     }
+
+    for (int ei = ctx->saved_extra_count - 1; ei >= 0; ei--) {
+        _invalid_parameter_handler prev = _set_thread_local_invalid_parameter_handler(redir_noop_invalid_param);
+        _dup2(ctx->saved_extra_fds[ei], ctx->saved_extra_targets[ei]);
+        _close(ctx->saved_extra_fds[ei]);
+        _set_thread_local_invalid_parameter_handler(prev);
+    }
+    ctx->saved_extra_count = 0;
 
     ctx->is_active = false;
 }
@@ -724,6 +1032,15 @@ bool redir_setup_handles(const RedirInfo *info, RedirHandles *hdls) {
     }
 
     if (info->has_stdout) {
+        if (info->noclobber && !info->stdout_append && !info->clobber_stdout &&
+            _stricmp(info->stdout_file, "NUL") != 0 && !is_virtual_dev_path(info->stdout_file)) {
+            DWORD attr = GetFileAttributesA(info->stdout_file);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                fprintf(stderr, "ntzsh: cannot overwrite existing file: %s\n", info->stdout_file);
+                redir_cleanup_handles(hdls);
+                return false;
+            }
+        }
         if (is_virtual_dev_path(info->stdout_file)) {
             hdls->h_out = open_virtual_dev_handle(info->stdout_file, true);
         } else {
@@ -775,8 +1092,12 @@ bool redir_setup_handles(const RedirInfo *info, RedirHandles *hdls) {
             hdls->h_err = NULL;
         }
         HANDLE h_target = hdls->h_out ? hdls->h_out : GetStdHandle(STD_OUTPUT_HANDLE);
-        DuplicateHandle(GetCurrentProcess(), h_target, GetCurrentProcess(),
-                        &hdls->h_err, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        if (!h_target || h_target == INVALID_HANDLE_VALUE ||
+            !DuplicateHandle(GetCurrentProcess(), h_target, GetCurrentProcess(),
+                             &hdls->h_err, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            redir_cleanup_handles(hdls);
+            return false;
+        }
         hdls->should_close_err = true;
     } else if (info->stdout_to_stderr) {
         if (hdls->should_close_out && hdls->h_out) {
@@ -784,8 +1105,12 @@ bool redir_setup_handles(const RedirInfo *info, RedirHandles *hdls) {
             hdls->h_out = NULL;
         }
         HANDLE h_target = hdls->h_err ? hdls->h_err : GetStdHandle(STD_ERROR_HANDLE);
-        DuplicateHandle(GetCurrentProcess(), h_target, GetCurrentProcess(),
-                        &hdls->h_out, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        if (!h_target || h_target == INVALID_HANDLE_VALUE ||
+            !DuplicateHandle(GetCurrentProcess(), h_target, GetCurrentProcess(),
+                             &hdls->h_out, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            redir_cleanup_handles(hdls);
+            return false;
+        }
         hdls->should_close_out = true;
     }
 

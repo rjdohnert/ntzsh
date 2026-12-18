@@ -4,6 +4,7 @@
 #include "shell.h"
 #include "zsh_omz.h"
 #include "shell_utils.h"
+#include "../io/redir.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@ void shell_assoc_declare(Shell *self, const char *name) {
     AssocEntry *e = (AssocEntry *)calloc(1, sizeof(AssocEntry));
     if (!e) return;
     e->array_name = _strdup(name);
+    if (!e->array_name) { free(e); return; }
     e->key = NULL;
     e->value = NULL;
     e->next = self->assoc_vars;
@@ -102,6 +104,13 @@ void shell_assoc_set(Shell *self, const char *name, const char *key, const char 
     e->array_name = _strdup(name);
     e->key = _strdup(key);
     e->value = _strdup(val ? val : "");
+    if (!e->array_name || !e->key || !e->value) {
+        free(e->array_name);
+        free(e->key);
+        free(e->value);
+        free(e);
+        return;
+    }
     e->next = self->assoc_vars;
     self->assoc_vars = e;
 }
@@ -154,6 +163,126 @@ void shell_expand_variables(Shell *self, const char *input, char *output, size_t
     shell_expand_variables_internal(self, input, output, out_len, 0);
 }
 
+static void append_ifs_split(Shell *self, const char *val, bool in_double, char **dst, char *end) {
+    if (!val) return;
+    if (in_double || !self || (!self->opt_posix && !self->opt_sh_word_split)) {
+        while (*val && *dst < end) *(*dst)++ = *val++;
+        return;
+    }
+    char ifs_buf[64];
+    bool ifs_set = false;
+    const char *ifs = shell_var_get_scalar(self, "IFS", ifs_buf, sizeof(ifs_buf), &ifs_set);
+    if (!ifs_set) ifs = " \t\n";
+    if (!*ifs) {
+        while (*val && *dst < end) *(*dst)++ = *val++;
+        return;
+    }
+
+    const char *p = val;
+    bool first_field = true;
+    while (*p && *dst < end) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\n') && strchr(ifs, *p) != NULL) p++;
+        if (!*p) break;
+        if (!first_field && *dst < end) *(*dst)++ = ' ';
+        first_field = false;
+
+        const char *fstart = p;
+        bool need_quote = false;
+        while (*p && strchr(ifs, *p) == NULL) {
+            if (*p == ' ' || *p == '\t') need_quote = true;
+            p++;
+        }
+        if (need_quote && *dst < end) *(*dst)++ = '"';
+        for (const char *q = fstart; q < p && *dst < end; q++) {
+            if (need_quote && (*q == '"' || *q == '\\') && *dst + 1 < end) *(*dst)++ = '\\';
+            *(*dst)++ = *q;
+        }
+        if (need_quote && *dst < end) *(*dst)++ = '"';
+        if (*p && strchr(ifs, *p) != NULL) p++;
+    }
+}
+
+static void run_subcmd_and_capture(Shell *self, const char *subcmd, bool in_double, char **dst, char *end) {
+    if (!self || !subcmd) return;
+    char temp_dir[MAX_PATH], temp_file[MAX_PATH];
+    if (GetTempPathA(sizeof(temp_dir), temp_dir) == 0 ||
+        GetTempFileNameA(temp_dir, "nzc", 0, temp_file) == 0) {
+        return;
+    }
+
+    char saved_cwd[MAX_PATH] = {0};
+    DWORD sc_len = GetCurrentDirectoryA(sizeof(saved_cwd), saved_cwd);
+    if (sc_len == 0 || sc_len >= sizeof(saved_cwd)) {
+        strncpy(saved_cwd, self->cwd, sizeof(saved_cwd) - 1);
+        saved_cwd[sizeof(saved_cwd) - 1] = '\0';
+    }
+    char *env_snapshot = GetEnvironmentStringsA();
+    ShellVar *vars_snapshot = shell_vars_snapshot(self);
+    bool saved_running = self->running;
+    int saved_exit_code = self->exit_code;
+    char *saved_traps[10] = {0};
+    shell_traps_enter_subshell(self, saved_traps);
+
+    RedirInfo rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    rinfo.has_stdout = true;
+    strncpy(rinfo.stdout_file, temp_file, sizeof(rinfo.stdout_file) - 1);
+    RedirContext rctx;
+    if (redir_apply_crt(&rinfo, &rctx)) {
+        self->vptr->execute_line(self, subcmd);
+        fflush(stdout);
+        redir_restore_crt(&rctx);
+    }
+    redir_info_free(&rinfo);
+
+    SetCurrentDirectoryA(saved_cwd);
+    strncpy(self->cwd, saved_cwd, sizeof(self->cwd) - 1);
+    self->cwd[sizeof(self->cwd) - 1] = '\0';
+    shell_traps_leave_subshell(self, saved_traps);
+    shell_vars_restore(self, vars_snapshot);
+    self->running = saved_running;
+    self->exit_code = saved_exit_code;
+    if (env_snapshot) {
+        char *cur_env = GetEnvironmentStringsA();
+        if (cur_env) {
+            for (char *cp = cur_env; *cp; cp += strlen(cp) + 1) {
+                if (*cp == '=') continue;
+                char *eq = strchr(cp, '=');
+                if (eq) {
+                    *eq = '\0';
+                    SetEnvironmentVariableA(cp, NULL);
+                    *eq = '=';
+                }
+            }
+            FreeEnvironmentStringsA(cur_env);
+        }
+        for (char *sp = env_snapshot; *sp; sp += strlen(sp) + 1) {
+            if (*sp == '=') continue;
+            char *eq = strchr(sp, '=');
+            if (eq) {
+                *eq = '\0';
+                SetEnvironmentVariableA(sp, eq + 1);
+                *eq = '=';
+            }
+        }
+        FreeEnvironmentStringsA(env_snapshot);
+    }
+
+    FILE *cf = fopen(temp_file, "rb");
+    if (cf) {
+        char *cap = (char *)malloc(NTZSH_MAX_INPUT);
+        if (cap) {
+            size_t rd = fread(cap, 1, NTZSH_MAX_INPUT - 1, cf);
+            while (rd > 0 && (cap[rd - 1] == '\n' || cap[rd - 1] == '\r')) rd--;
+            cap[rd] = '\0';
+            append_ifs_split(self, cap, in_double, dst, end);
+            free(cap);
+        }
+        fclose(cf);
+    }
+    DeleteFileA(temp_file);
+}
+
 static void shell_expand_variables_internal(Shell *self, const char *input, char *output, size_t out_len, int depth) {
     if (!input || !output || out_len == 0) return;
     if (!self) {
@@ -170,6 +299,20 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
     char *dst = output;
     char *end = output + out_len - 1;
     bool in_single = false;
+    bool in_double = false;
+
+    struct ExpandScratch {
+        char nest_val[NTZSH_MAX_INPUT];
+        char env_buf[NTZSH_MAX_INPUT];
+        char result_buf[NTZSH_MAX_INPUT];
+    } *es = (struct ExpandScratch *)calloc(1, sizeof(*es));
+    if (!es) {
+        output[0] = '\0';
+        return;
+    }
+    #define nest_val (es->nest_val)
+    #define env_buf (es->env_buf)
+    #define result_buf (es->result_buf)
 
     while (*src && dst < end) {
         /* ANSI-C quoting: $'...' */
@@ -198,35 +341,86 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             continue;
         }
 
-        if (*src == '\'') {
+        if (*src == '\\' && !in_single && src[1]) {
+            if (!in_double || src[1] == '$' || src[1] == '`' || src[1] == '"' || src[1] == '\\') {
+                *dst++ = *src++;
+                if (dst < end) *dst++ = *src++;
+                continue;
+            }
+        }
+
+        if (*src == '\'' && !in_double) {
             in_single = !in_single;
             *dst++ = *src++;
             continue;
         }
-
-        /* Tilde expansion (skip standalone =~ operator) */
-        if (!in_single && *src == '~' &&
-            (src == input || *(src - 1) == ' ' || *(src - 1) == '\t' ||
-             (*(src - 1) == '=' && (src == input + 1 || (*(src - 2) != ' ' && *(src - 2) != '\t')))) &&
-            (*(src + 1) == '/' || *(src + 1) == '\\' || *(src + 1) == ' ' || *(src + 1) == '\t' || *(src + 1) == '\0')) {
-            char home[MAX_PATH];
-            if (GetEnvironmentVariableA("USERPROFILE", home, sizeof(home)) == 0 &&
-                GetEnvironmentVariableA("HOME", home, sizeof(home)) == 0) {
-                strcpy(home, ".");
-            }
-            const char *h = home;
-            while (*h && dst < end) *dst++ = *h++;
-            src++;
+        if (*src == '"' && !in_single) {
+            in_double = !in_double;
+            *dst++ = *src++;
             continue;
+        }
+
+        /* Tilde expansion: ~ and ~user (skip standalone =~ operator) */
+        if (!in_single && !in_double && *src == '~' &&
+            (src == input || *(src - 1) == ' ' || *(src - 1) == '\t' ||
+             (*(src - 1) == '=' && (src == input + 1 || (*(src - 2) != ' ' && *(src - 2) != '\t'))))) {
+            if (*(src + 1) == '/' || *(src + 1) == '\\' || *(src + 1) == ' ' || *(src + 1) == '\t' || *(src + 1) == '\0') {
+                char home[MAX_PATH] = {0};
+                DWORD hlen = GetEnvironmentVariableA("USERPROFILE", home, sizeof(home));
+                if (hlen == 0 || hlen >= sizeof(home)) {
+                    hlen = GetEnvironmentVariableA("HOME", home, sizeof(home));
+                }
+                if (hlen == 0 || hlen >= sizeof(home)) {
+                    strcpy(home, ".");
+                }
+                const char *h = home;
+                while (*h && dst < end) *dst++ = *h++;
+                src++;
+                continue;
+            } else if (isalnum((unsigned char)*(src + 1)) || *(src + 1) == '_' || *(src + 1) == '-' || *(src + 1) == '.') {
+                const char *uend = src + 1;
+                while (*uend && *uend != '/' && *uend != '\\' && *uend != ' ' && *uend != '\t') uend++;
+                size_t ulen = (size_t)(uend - (src + 1));
+                char uname[128] = {0};
+                if (ulen < sizeof(uname)) {
+                    memcpy(uname, src + 1, ulen);
+                    uname[ulen] = '\0';
+                    char cur_user[128] = {0};
+                    DWORD culen = sizeof(cur_user);
+                    char resolved_home[MAX_PATH] = {0};
+                    if (GetUserNameA(cur_user, &culen) && _stricmp(uname, cur_user) == 0) {
+                        DWORD hlen = GetEnvironmentVariableA("USERPROFILE", resolved_home, sizeof(resolved_home));
+                        if (hlen == 0 || hlen >= sizeof(resolved_home)) {
+                            GetEnvironmentVariableA("HOME", resolved_home, sizeof(resolved_home));
+                        }
+                    } else {
+                        char sysdrv[16] = "C:";
+                        GetEnvironmentVariableA("SystemDrive", sysdrv, sizeof(sysdrv));
+                        snprintf(resolved_home, sizeof(resolved_home), "%s\\Users\\%s", sysdrv, uname);
+                        DWORD attr = GetFileAttributesA(resolved_home);
+                        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                            resolved_home[0] = '\0';
+                        }
+                    }
+                    if (resolved_home[0]) {
+                        const char *h = resolved_home;
+                        while (*h && dst < end) *dst++ = *h++;
+                        src = uend;
+                        continue;
+                    }
+                }
+            }
         }
 
         /* Arithmetic expansion: $(( ... )) */
         if (!in_single && src[0] == '$' && src[1] == '(' && src[2] == '(') {
             src += 3;
-            char expr[NTZSH_MAX_INPUT];
+            char *expr = (char *)malloc(NTZSH_MAX_INPUT);
+            char *exp_expr = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!expr || !exp_expr) { free(expr); free(exp_expr); break; }
             char *ep = expr;
             int depth_parens = 1;
-            while (*src && depth_parens > 0 && ep < expr + sizeof(expr) - 2) {
+            while (*src && depth_parens > 0 && ep < expr + NTZSH_MAX_INPUT - 2) {
                 if (src[0] == '(' && src[1] == '(') { depth_parens++; *ep++ = *src++; *ep++ = *src++; }
                 else if (src[0] == ')' && src[1] == ')') {
                     depth_parens--;
@@ -239,11 +433,12 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             *ep = '\0';
 
             /* Expand variables inside arithmetic expression first */
-            char exp_expr[NTZSH_MAX_INPUT];
-            shell_expand_variables_internal(self, expr, exp_expr, sizeof(exp_expr), depth + 1);
+            shell_expand_variables_internal(self, expr, exp_expr, NTZSH_MAX_INPUT, depth + 1);
 
             bool err = false;
             NumberValue res = math_eval(exp_expr, shell_var_lookup, shell_var_set, self, &err);
+            free(expr);
+            free(exp_expr);
             if (self->opt_posix) {
                 /* In POSIX/PSOX mode, enforce integer arithmetic */
                 double dv = math_to_double(res);
@@ -263,14 +458,15 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             (src == input || *(src - 1) == ' ' || *(src - 1) == '\t')) {
             bool is_out_sub = (src[0] == '>');
             src += 2;
-            char subcmd[NTZSH_MAX_INPUT];
+            char *subcmd = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!subcmd) continue;
             size_t si = 0;
             int pdepth = 1;
             bool sub_sq = false, sub_dq = false;
-            while (*src && pdepth > 0 && si < sizeof(subcmd) - 1) {
+            while (*src && pdepth > 0 && si < NTZSH_MAX_INPUT - 1) {
                 if (*src == '\\' && !sub_sq && src[1]) {
                     subcmd[si++] = *src++;
-                    if (si < sizeof(subcmd) - 1) subcmd[si++] = *src++;
+                    if (si < NTZSH_MAX_INPUT - 1) subcmd[si++] = *src++;
                     continue;
                 }
                 if (*src == '\'' && !sub_dq) sub_sq = !sub_sq;
@@ -287,36 +483,47 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             subcmd[si] = '\0';
 
             char temp_dir[MAX_PATH], temp_file[MAX_PATH];
+            if (is_out_sub && (!self || self->procsub_out_count >= 16)) {
+                free(subcmd);
+                continue;
+            }
             if (GetTempPathA(sizeof(temp_dir), temp_dir) > 0 &&
                 GetTempFileNameA(temp_dir, "nzp", 0, temp_file) > 0) {
                 if (is_out_sub) {
-                    if (self && self->procsub_out_count < 16) {
-                        self->procsub_out_files[self->procsub_out_count] = _strdup(temp_file);
-                        self->procsub_out_cmds[self->procsub_out_count] = _strdup(subcmd);
-                        self->procsub_out_count++;
-                    }
+                    self->procsub_out_files[self->procsub_out_count] = _strdup(temp_file);
+                    self->procsub_out_cmds[self->procsub_out_count] = _strdup(subcmd);
+                    self->procsub_out_count++;
                 } else {
-                    char redir_cmd[NTZSH_MAX_INPUT];
-                    snprintf(redir_cmd, sizeof(redir_cmd), "%s > \"%s\"", subcmd, temp_file);
-                    self->vptr->execute_line(self, redir_cmd);
+                    RedirInfo rinfo;
+                    memset(&rinfo, 0, sizeof(rinfo));
+                    rinfo.has_stdout = true;
+                    strncpy(rinfo.stdout_file, temp_file, sizeof(rinfo.stdout_file) - 1);
+                    RedirContext rctx;
+                    if (redir_apply_crt(&rinfo, &rctx)) {
+                        self->vptr->execute_line(self, subcmd);
+                        redir_restore_crt(&rctx);
+                    }
+                    redir_info_free(&rinfo);
                 }
                 const char *tp = temp_file;
                 while (*tp && dst < end) *dst++ = *tp++;
             }
+            free(subcmd);
             continue;
         }
 
         /* Command substitution: $( ... ) with nested paren & quote support */
         if (!in_single && src[0] == '$' && src[1] == '(' && src[2] != '(') {
             src += 2;
-            char subcmd[NTZSH_MAX_INPUT];
+            char *subcmd = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!subcmd) continue;
             size_t si = 0;
             int pdepth = 1;
             bool sub_sq = false, sub_dq = false;
-            while (*src && pdepth > 0 && si < sizeof(subcmd) - 1) {
+            while (*src && pdepth > 0 && si < NTZSH_MAX_INPUT - 1) {
                 if (*src == '\\' && !sub_sq && src[1]) {
                     subcmd[si++] = *src++;
-                    if (si < sizeof(subcmd) - 1) subcmd[si++] = *src++;
+                    if (si < NTZSH_MAX_INPUT - 1) subcmd[si++] = *src++;
                     continue;
                 }
                 if (*src == '\'' && !sub_dq) sub_sq = !sub_sq;
@@ -357,31 +564,31 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     }
                     fclose(sf);
                 }
+                free(subcmd);
                 continue;
             }
 
-            char temp_dir[MAX_PATH], temp_file[MAX_PATH];
-            if (GetTempPathA(sizeof(temp_dir), temp_dir) > 0 &&
-                GetTempFileNameA(temp_dir, "nzc", 0, temp_file) > 0) {
-                char redir_cmd[NTZSH_MAX_INPUT];
-                snprintf(redir_cmd, sizeof(redir_cmd), "%s > \"%s\"", subcmd, temp_file);
-                self->vptr->execute_line(self, redir_cmd);
-                FILE *cf = fopen(temp_file, "rb");
-                if (cf) {
-                    char *cap = (char *)malloc(NTZSH_MAX_INPUT);
-                    if (cap) {
-                        size_t rd = fread(cap, 1, NTZSH_MAX_INPUT - 1, cf);
-                        while (rd > 0 && (cap[rd - 1] == '\n' || cap[rd - 1] == '\r')) rd--;
-                        cap[rd] = '\0';
-                        for (size_t k = 0; k < rd && dst < end; k++) {
-                            *dst++ = (cap[k] == '\n' || cap[k] == '\r') ? ' ' : cap[k];
-                        }
-                        free(cap);
-                    }
-                    fclose(cf);
+            run_subcmd_and_capture(self, subcmd, in_double, &dst, end);
+            free(subcmd);
+            continue;
+        }
+
+        /* Backtick command substitution: ` ... ` */
+        if (!in_single && *src == '`') {
+            src++;
+            char *subcmd = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!subcmd) continue;
+            size_t si = 0;
+            while (*src && *src != '`' && si < NTZSH_MAX_INPUT - 1) {
+                if (*src == '\\' && (src[1] == '$' || src[1] == '`' || src[1] == '\\')) {
+                    src++;
                 }
-                DeleteFileA(temp_file);
+                subcmd[si++] = *src++;
             }
+            if (*src == '`') src++;
+            subcmd[si] = '\0';
+            run_subcmd_and_capture(self, subcmd, in_double, &dst, end);
+            free(subcmd);
             continue;
         }
 
@@ -417,24 +624,75 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                 const char *n = num_buf;
                 while (*n && dst < end) *dst++ = *n++;
                 continue;
-            } else if (*src == '*' || *src == '@') {
+            } else if (*src == '-') {
                 src++;
+                char flags_buf[16];
+                size_t fi = 0;
+                if (self->opt_allexport) flags_buf[fi++] = 'a';
+                if (self->opt_errexit)   flags_buf[fi++] = 'e';
+                if (self->opt_noglob)    flags_buf[fi++] = 'f';
+                if (self->opt_nounset)   flags_buf[fi++] = 'u';
+                if (self->opt_xtrace)    flags_buf[fi++] = 'x';
+                if (self->opt_noclobber) flags_buf[fi++] = 'C';
+                flags_buf[fi] = '\0';
+                const char *fp = flags_buf;
+                while (*fp && dst < end) *dst++ = *fp++;
+                continue;
+            } else if (*src == '*' || *src == '@') {
+                char sym = *src++;
                 int cnt = self->call_stack ? self->call_stack->argc : self->script_argc;
                 char **v = self->call_stack ? self->call_stack->argv : self->script_argv;
-                for (int a = 0; a < cnt; a++) {
-                    const char *parg = v[a];
-                    while (*parg && dst < end) *dst++ = *parg++;
-                    if (a < cnt - 1 && dst < end) *dst++ = ' ';
+                if (sym == '@' && in_double) {
+                    if (cnt == 0 && dst > output && *(dst - 1) == '"' && *src == '"') {
+                        dst--;
+                        src++;
+                        in_double = false;
+                    } else if (v) {
+                        for (int a = 0; a < cnt; a++) {
+                            if (a > 0) {
+                                if (dst < end) *dst++ = '"';
+                                if (dst < end) *dst++ = ' ';
+                                if (dst < end) *dst++ = '"';
+                            }
+                            const char *parg = v[a];
+                            if (parg) {
+                                while (*parg && dst < end) {
+                                    if ((*parg == '"' || *parg == '\\') && dst + 1 < end) *dst++ = '\\';
+                                    *dst++ = *parg++;
+                                }
+                            }
+                        }
+                    }
+                } else if (v) {
+                    char sep = ' ';
+                    if (sym == '*' && in_double) {
+                        char ibuf[16];
+                        bool iset = false;
+                        const char *ifs = shell_var_get_scalar(self, "IFS", ibuf, sizeof(ibuf), &iset);
+                        if (iset) sep = ifs[0]; /* '\0' if IFS="" */
+                    }
+                    for (int a = 0; a < cnt; a++) {
+                        const char *parg = v[a];
+                        if (parg) {
+                            if (!in_double) append_ifs_split(self, parg, false, &dst, end);
+                            else while (*parg && dst < end) *dst++ = *parg++;
+                        }
+                        if (a < cnt - 1 && sep != '\0' && dst < end) *dst++ = sep;
+                    }
                 }
                 continue;
             } else if (isdigit((unsigned char)*src)) {
                 int pos = *src - '0';
                 src++;
+                if (pos == 0) {
+                    const char *a0 = (self && self->argv0) ? self->argv0 : "ntzsh";
+                    while (*a0 && dst < end) *dst++ = *a0++;
+                    continue;
+                }
                 int cnt = self->call_stack ? self->call_stack->argc : self->script_argc;
                 char **v = self->call_stack ? self->call_stack->argv : self->script_argv;
-                if (pos > 0 && pos <= cnt) {
-                    const char *parg = v[pos - 1];
-                    while (*parg && dst < end) *dst++ = *parg++;
+                if (v && pos > 0 && pos <= cnt && v[pos - 1]) {
+                    append_ifs_split(self, v[pos - 1], in_double, &dst, end);
                 }
                 continue;
             }
@@ -445,7 +703,7 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             bool check_set = false;
             bool is_bang = false;
             bool has_nest_val = false;
-            char nest_val[NTZSH_MAX_INPUT] = {0};
+            nest_val[0] = '\0';
             char nested_rewritten[512] = {0};
             if (*src == '{') {
                 is_braced = true;
@@ -552,7 +810,8 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                         strncpy(var_name, expr_p, nlen);
                         var_name[nlen] = '\0';
                     }
-                    if (colon[1] == '-' || colon[1] == '=' || colon[1] == '?' || colon[1] == '+') {
+                    if (colon[1] == '-' || colon[1] == '=' || colon[1] == '?' || colon[1] == '+' ||
+                        colon[1] == '#' || colon[1] == '|' || colon[1] == '*') {
                         op = ':';
                         op_extra = colon[1];
                         pattern_arg = colon + 2;
@@ -613,7 +872,26 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     op = ',';
                     if (comma_op[1] == ',') op_extra = ',';
                 } else {
-                    strncpy(var_name, expr_p, sizeof(var_name) - 1);
+                    const char *uncol = NULL;
+                    for (const char *p = expr_p; *p; p++) {
+                        if (*p == '[' || *p == ']') break;
+                        if (p > expr_p && (*p == '-' || *p == '=' || *p == '?' || *p == '+')) {
+                            uncol = p;
+                            break;
+                        }
+                    }
+                    if (uncol) {
+                        size_t nlen = (size_t)(uncol - expr_p);
+                        if (nlen < sizeof(var_name)) {
+                            strncpy(var_name, expr_p, nlen);
+                            var_name[nlen] = '\0';
+                        }
+                        op = 'U'; /* Uncolonized POSIX modifier: - = ? + */
+                        op_extra = *uncol;
+                        pattern_arg = uncol + 1;
+                    } else {
+                        strncpy(var_name, expr_p, sizeof(var_name) - 1);
+                    }
                 }
             } else {
                 strncpy(var_name, var_expr, sizeof(var_name) - 1);
@@ -664,7 +942,6 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                 }
             }
 
-            char env_buf[NTZSH_MAX_INPUT];
             const char *val = NULL;
             bool var_is_set = false;
 
@@ -754,7 +1031,7 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     int jid = atoi(assoc_key);
                     val = "";
                     if (self->job_mgr && jid > 0) {
-                        for (int ji = 0; ji < self->job_mgr->count; ji++) {
+                        for (int ji = 0; ji < NTZSH_MAX_JOBS; ji++) {
                             if (self->job_mgr->jobs[ji].id == jid) {
                                 const char *st = (self->job_mgr->jobs[ji].state == JOB_RUNNING) ? "running" :
                                                  (self->job_mgr->jobs[ji].state == JOB_STOPPED) ? "suspended" : "done";
@@ -905,31 +1182,27 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                          self->opt_extended_glob ? "on" : "off");
                 val = env_buf;
             } else {
-                DWORD len = GetEnvironmentVariableA(resolved_name, env_buf, sizeof(env_buf));
-                if (len > 0 && len < sizeof(env_buf)) {
-                    val = env_buf;
+                const char *sval = shell_var_get_scalar(self, resolved_name, env_buf, sizeof(env_buf), &var_is_set);
+                if (var_is_set && sval) {
+                    val = sval;
                 }
             }
             if (is_bang && !is_count && val && *val) {
                 const char *indir_name = local_var_resolve_nameref(self, val);
-                const char *il = local_var_get(self, indir_name);
-                if (il) {
-                    val = il;
-                } else if (GetEnvironmentVariableA(indir_name, env_buf, sizeof(env_buf)) > 0) {
-                    val = env_buf;
-                } else {
-                    val = "";
-                }
+                bool indir_set = false;
+                const char *ival = shell_var_get_scalar(self, indir_name, env_buf, sizeof(env_buf), &indir_set);
+                val = (indir_set && ival) ? ival : "";
             }
             }
 
-            char result_buf[NTZSH_MAX_INPUT] = {0};
+            result_buf[0] = '\0';
 
             /* Array indexing and slicing for general variables */
             if (bracket && val && _stricmp(var_name, "pipestatus") != 0 && _stricmp(var_name, "PIPESTATUS") != 0) {
-                char val_copy[NTZSH_MAX_INPUT];
-                strncpy(val_copy, val, sizeof(val_copy) - 1);
-                val_copy[sizeof(val_copy) - 1] = '\0';
+                char *val_copy = (char *)malloc(NTZSH_MAX_INPUT);
+                if (!val_copy) { val = ""; } else {
+                strncpy(val_copy, val, NTZSH_MAX_INPUT - 1);
+                val_copy[NTZSH_MAX_INPUT - 1] = '\0';
                 char *words[256];
                 int wcnt = 0;
                 char *wp = val_copy;
@@ -961,6 +1234,8 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                         val = "";
                     }
                 }
+                free(val_copy);
+                }
             }
 
             /* Handle POSIX Parameter Expansion Modifiers */
@@ -982,21 +1257,103 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     val = result_buf;
                 }
             } else if (op == ':') {
+                char exp_pat[NTZSH_MAX_INPUT] = {0};
+                if (pattern_arg && strchr(pattern_arg, '$') != NULL) {
+                    shell_expand_variables_internal(self, pattern_arg, exp_pat, sizeof(exp_pat), depth + 1);
+                    pattern_arg = exp_pat;
+                }
                 if (op_extra == '-') {
                     if (!val || *val == '\0') val = pattern_arg;
                 } else if (op_extra == '=') {
                     if (!val || *val == '\0') {
                         val = pattern_arg;
-                        SetEnvironmentVariableA(var_name, pattern_arg);
                         if (self->call_stack) local_var_set(self, var_name, pattern_arg);
+                        else shell_var_set_scalar(self, var_name, pattern_arg, false);
                     }
                 } else if (op_extra == '+') {
                     if (val && *val != '\0') val = pattern_arg;
                     else val = "";
                 } else if (op_extra == '?') {
                     if (!val || *val == '\0') {
-                        fprintf(stderr, "ntzsh: %s: %s\n", var_name, pattern_arg ? pattern_arg : "parameter null or not set");
+                        fprintf(stderr, "ntzsh: %s: %s\n", var_name, (pattern_arg && *pattern_arg) ? pattern_arg : "parameter null or not set");
                         self->last_exit_code = 1;
+                        if (!self->is_interactive) {
+                            self->exit_code = 1;
+                            self->running = false;
+                        }
+                        val = "";
+                    }
+                } else if (op_extra == '#' && val && pattern_arg) {
+                    bool keep_match = (strchr(zsh_flags, 'M') != NULL);
+                    char *fcopy = (char *)malloc(NTZSH_MAX_INPUT);
+                    if (fcopy) {
+                        strncpy(fcopy, val, NTZSH_MAX_INPUT - 1);
+                        fcopy[NTZSH_MAX_INPUT - 1] = '\0';
+                        result_buf[0] = '\0';
+                        char *sp = NULL;
+                        char *tok = strtok_s(fcopy, " \t", &sp);
+                        while (tok) {
+                            bool m = zsh_glob_match_pattern(pattern_arg, tok);
+                            if (keep_match ? m : !m) {
+                                if (result_buf[0]) strncat(result_buf, " ", sizeof(result_buf) - strlen(result_buf) - 1);
+                                strncat(result_buf, tok, sizeof(result_buf) - strlen(result_buf) - 1);
+                            }
+                            tok = strtok_s(NULL, " \t", &sp);
+                        }
+                        free(fcopy);
+                        val = result_buf;
+                    }
+                } else if ((op_extra == '|' || op_extra == '*') && val && pattern_arg) {
+                    bool is_intersect = (op_extra == '*');
+                    char *fcopy = (char *)malloc(NTZSH_MAX_INPUT);
+                    if (fcopy) {
+                        strncpy(fcopy, val, NTZSH_MAX_INPUT - 1);
+                        fcopy[NTZSH_MAX_INPUT - 1] = '\0';
+                        result_buf[0] = '\0';
+                        int olen = zsh_array_len(self, pattern_arg);
+                        char *sp = NULL;
+                        char *tok = strtok_s(fcopy, " \t", &sp);
+                        while (tok) {
+                            bool in_other = false;
+                            for (int oi = 1; oi <= olen; oi++) {
+                                const char *oe = zsh_array_get_elem(self, pattern_arg, oi);
+                                if (oe && strcmp(oe, tok) == 0) { in_other = true; break; }
+                            }
+                            if (is_intersect ? in_other : !in_other) {
+                                if (result_buf[0]) strncat(result_buf, " ", sizeof(result_buf) - strlen(result_buf) - 1);
+                                strncat(result_buf, tok, sizeof(result_buf) - strlen(result_buf) - 1);
+                            }
+                            tok = strtok_s(NULL, " \t", &sp);
+                        }
+                        free(fcopy);
+                        val = result_buf;
+                    }
+                }
+            } else if (op == 'U') {
+                char exp_pat[NTZSH_MAX_INPUT] = {0};
+                if (pattern_arg && strchr(pattern_arg, '$') != NULL) {
+                    shell_expand_variables_internal(self, pattern_arg, exp_pat, sizeof(exp_pat), depth + 1);
+                    pattern_arg = exp_pat;
+                }
+                if (op_extra == '-') {
+                    if (!var_is_set) val = pattern_arg;
+                } else if (op_extra == '=') {
+                    if (!var_is_set) {
+                        val = pattern_arg;
+                        if (self->call_stack) local_var_set(self, var_name, pattern_arg);
+                        else shell_var_set_scalar(self, var_name, pattern_arg, false);
+                    }
+                } else if (op_extra == '+') {
+                    if (var_is_set) val = pattern_arg;
+                    else val = "";
+                } else if (op_extra == '?') {
+                    if (!var_is_set) {
+                        fprintf(stderr, "ntzsh: %s: %s\n", var_name, (pattern_arg && *pattern_arg) ? pattern_arg : "parameter not set");
+                        self->last_exit_code = 1;
+                        if (!self->is_interactive) {
+                            self->exit_code = 1;
+                            self->running = false;
+                        }
                         val = "";
                     }
                 }
@@ -1026,18 +1383,98 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     val = "";
                 }
             } else if (op == '#' && val && pattern_arg) {
-                size_t plen = strlen(pattern_arg);
-                if (strncmp(val, pattern_arg, plen) == 0) {
-                    val += plen;
+                size_t vlen = strlen(val);
+                bool has_m = (strchr(zsh_flags, 'M') != NULL);
+                bool has_b = (strchr(zsh_flags, 'B') != NULL);
+                bool has_e = (strchr(zsh_flags, 'E') != NULL);
+                bool longest = (op_extra == '#');
+                size_t match_len = (size_t)-1;
+                if (strpbrk(pattern_arg, "*?") != NULL) {
+                    if (longest) {
+                        for (size_t k = vlen; k <= vlen; k--) {
+                            char sub[NTZSH_MAX_INPUT];
+                            size_t clen = k < sizeof(sub) ? k : sizeof(sub) - 1;
+                            memcpy(sub, val, clen);
+                            sub[clen] = '\0';
+                            if (zsh_glob_match_pattern(pattern_arg, sub)) { match_len = clen; break; }
+                            if (k == 0) break;
+                        }
+                    } else {
+                        for (size_t k = 0; k <= vlen; k++) {
+                            char sub[NTZSH_MAX_INPUT];
+                            size_t clen = k < sizeof(sub) ? k : sizeof(sub) - 1;
+                            memcpy(sub, val, clen);
+                            sub[clen] = '\0';
+                            if (zsh_glob_match_pattern(pattern_arg, sub)) { match_len = clen; break; }
+                        }
+                    }
+                } else {
+                    size_t plen = strlen(pattern_arg);
+                    if (strncmp(val, pattern_arg, plen) == 0) match_len = plen;
+                }
+                if (match_len != (size_t)-1) {
+                    if (has_b) {
+                        snprintf(result_buf, sizeof(result_buf), "1");
+                        val = result_buf;
+                    } else if (has_e) {
+                        snprintf(result_buf, sizeof(result_buf), "%zu", match_len + 1);
+                        val = result_buf;
+                    } else if (has_m) {
+                        if (match_len >= sizeof(result_buf)) match_len = sizeof(result_buf) - 1;
+                        memcpy(result_buf, val, match_len);
+                        result_buf[match_len] = '\0';
+                        val = result_buf;
+                    } else {
+                        val += match_len;
+                    }
+                } else if (has_m) {
+                    val = "";
+                } else if (has_b || has_e) {
+                    snprintf(result_buf, sizeof(result_buf), "%zu", vlen + 1);
+                    val = result_buf;
                 }
             } else if (op == '%' && val && pattern_arg) {
                 size_t vlen = strlen(val);
-                size_t plen = strlen(pattern_arg);
-                if (vlen >= plen && strcmp(val + vlen - plen, pattern_arg) == 0) {
-                    size_t rem_len = vlen - plen;
-                    if (rem_len >= sizeof(result_buf)) rem_len = sizeof(result_buf) - 1;
-                    strncpy(result_buf, val, rem_len);
-                    result_buf[rem_len] = '\0';
+                bool has_m = (strchr(zsh_flags, 'M') != NULL);
+                bool has_b = (strchr(zsh_flags, 'B') != NULL);
+                bool has_e = (strchr(zsh_flags, 'E') != NULL);
+                bool longest = (op_extra == '%');
+                size_t match_start = (size_t)-1;
+                if (strpbrk(pattern_arg, "*?") != NULL) {
+                    if (longest) {
+                        for (size_t k = 0; k <= vlen; k++) {
+                            if (zsh_glob_match_pattern(pattern_arg, val + k)) { match_start = k; break; }
+                        }
+                    } else {
+                        for (size_t k = vlen; k <= vlen; k--) {
+                            if (zsh_glob_match_pattern(pattern_arg, val + k)) { match_start = k; break; }
+                            if (k == 0) break;
+                        }
+                    }
+                } else {
+                    size_t plen = strlen(pattern_arg);
+                    if (vlen >= plen && strcmp(val + vlen - plen, pattern_arg) == 0) match_start = vlen - plen;
+                }
+                if (match_start != (size_t)-1) {
+                    if (has_b) {
+                        snprintf(result_buf, sizeof(result_buf), "%zu", match_start + 1);
+                        val = result_buf;
+                    } else if (has_e) {
+                        snprintf(result_buf, sizeof(result_buf), "%zu", vlen + 1);
+                        val = result_buf;
+                    } else if (has_m) {
+                        val += match_start;
+                    } else {
+                        size_t rem_len = match_start;
+                        if (rem_len >= sizeof(result_buf)) rem_len = sizeof(result_buf) - 1;
+                        strncpy(result_buf, val, rem_len);
+                        result_buf[rem_len] = '\0';
+                        val = result_buf;
+                    }
+                } else if (has_m) {
+                    val = "";
+                } else if (has_b || has_e) {
+                    snprintf(result_buf, sizeof(result_buf), "%zu", vlen + 1);
                     val = result_buf;
                 }
             } else if (op == '/' && val && pattern_arg) {
@@ -1062,14 +1499,24 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                     size_t flen = strlen(find_str);
                     size_t rlen = strlen(replace_str);
                     bool replace_all = (op_extra == '/');
+                    int target_occ = 1;
+                    const char *iflag = strstr(zsh_flags, "I:");
+                    if (iflag) target_occ = atoi(iflag + 2);
+                    if (target_occ < 1) target_occ = 1;
+                    int occ = 0;
 
                     while (*vp && out_p < out_end) {
                         if (strncmp(vp, find_str, flen) == 0) {
-                            for (size_t k = 0; k < rlen && out_p < out_end; k++) *out_p++ = replace_str[k];
-                            vp += flen;
-                            if (!replace_all) {
-                                while (*vp && out_p < out_end) *out_p++ = *vp++;
-                                break;
+                            occ++;
+                            if (replace_all || occ == target_occ) {
+                                for (size_t k = 0; k < rlen && out_p < out_end; k++) *out_p++ = replace_str[k];
+                                vp += flen;
+                                if (!replace_all) {
+                                    while (*vp && out_p < out_end) *out_p++ = *vp++;
+                                    break;
+                                }
+                            } else {
+                                *out_p++ = *vp++;
                             }
                         } else {
                             *out_p++ = *vp++;
@@ -1134,6 +1581,81 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                         for (char *q = result_buf; *q; q++) {
                             if (*q == '\r' || *q == '\n') *q = ' ';
                         }
+                    } else if (zsh_flags[fi] == 'F') {
+                        for (char *q = result_buf; *q; q++) {
+                            if (*q == ' ') *q = '\n';
+                        }
+                    } else if (zsh_flags[fi] == 'z') {
+                        char zbuf[NTZSH_MAX_INPUT] = {0};
+                        size_t zi = 0;
+                        bool in_sq = false, in_dq = false, in_sp = true;
+                        for (char *q = result_buf; *q && zi + 2 < sizeof(zbuf); q++) {
+                            if (*q == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+                            if (*q == '"' && !in_sq) { in_dq = !in_dq; continue; }
+                            if (!in_sq && !in_dq && isspace((unsigned char)*q)) {
+                                if (!in_sp) { zbuf[zi++] = ' '; in_sp = true; }
+                            } else {
+                                zbuf[zi++] = *q;
+                                in_sp = false;
+                            }
+                        }
+                        if (zi > 0 && zbuf[zi - 1] == ' ') zi--;
+                        zbuf[zi] = '\0';
+                        strncpy(result_buf, zbuf, sizeof(result_buf) - 1);
+                        result_buf[sizeof(result_buf) - 1] = '\0';
+                    } else if (zsh_flags[fi] == 'u') {
+                        char *uwords[256];
+                        int ucnt = 0;
+                        char ucopy[NTZSH_MAX_INPUT];
+                        strncpy(ucopy, result_buf, sizeof(ucopy) - 1);
+                        ucopy[sizeof(ucopy) - 1] = '\0';
+                        char *usp = NULL;
+                        char *tok = strtok_s(ucopy, " \t", &usp);
+                        while (tok && ucnt < 256) {
+                            bool dup = false;
+                            for (int ui = 0; ui < ucnt; ui++) {
+                                if (strcmp(uwords[ui], tok) == 0) { dup = true; break; }
+                            }
+                            if (!dup) uwords[ucnt++] = tok;
+                            tok = strtok_s(NULL, " \t", &usp);
+                        }
+                        result_buf[0] = '\0';
+                        for (int ui = 0; ui < ucnt; ui++) {
+                            if (ui > 0) strncat(result_buf, " ", sizeof(result_buf) - strlen(result_buf) - 1);
+                            strncat(result_buf, uwords[ui], sizeof(result_buf) - strlen(result_buf) - 1);
+                        }
+                    } else if (zsh_flags[fi] == 'o' || zsh_flags[fi] == 'O') {
+                        bool desc = (zsh_flags[fi] == 'O');
+                        bool icase = (strchr(zsh_flags, 'i') != NULL);
+                        bool num = (strchr(zsh_flags, 'n') != NULL);
+                        char *swords[256];
+                        int scnt = 0;
+                        char scopy[NTZSH_MAX_INPUT];
+                        strncpy(scopy, result_buf, sizeof(scopy) - 1);
+                        scopy[sizeof(scopy) - 1] = '\0';
+                        char *ssp = NULL;
+                        char *tok = strtok_s(scopy, " \t", &ssp);
+                        while (tok && scnt < 256) { swords[scnt++] = tok; tok = strtok_s(NULL, " \t", &ssp); }
+                        for (int a = 0; a < scnt; a++) {
+                            for (int b = a + 1; b < scnt; b++) {
+                                int cmp = 0;
+                                if (num) {
+                                    long long va = _strtoi64(swords[a], NULL, 10);
+                                    long long vb = _strtoi64(swords[b], NULL, 10);
+                                    cmp = (va > vb) ? 1 : (va < vb ? -1 : 0);
+                                } else {
+                                    cmp = icase ? _stricmp(swords[a], swords[b]) : strcmp(swords[a], swords[b]);
+                                }
+                                if (desc ? (cmp < 0) : (cmp > 0)) {
+                                    char *tmp = swords[a]; swords[a] = swords[b]; swords[b] = tmp;
+                                }
+                            }
+                        }
+                        result_buf[0] = '\0';
+                        for (int a = 0; a < scnt; a++) {
+                            if (a > 0) strncat(result_buf, " ", sizeof(result_buf) - strlen(result_buf) - 1);
+                            strncat(result_buf, swords[a], sizeof(result_buf) - strlen(result_buf) - 1);
+                        }
                     } else if (zsh_flags[fi] == 'P') {
                         char indir[NTZSH_MAX_INPUT] = {0};
                         const char *il = local_var_get(self, result_buf);
@@ -1144,27 +1666,82 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                         } else {
                             result_buf[0] = '\0';
                         }
+                    } else if (zsh_flags[fi] == 'p') {
+                        /* Modifier prefix for (ps:sep:) / (pj:sep:) */
                     } else if (zsh_flags[fi] == 's' && zsh_flags[fi + 1] != '\0') {
+                        bool interp_p = (fi > 0 && zsh_flags[fi - 1] == 'p');
                         char delim = zsh_flags[fi + 1];
                         const char *sep_end = strchr(zsh_flags + fi + 2, delim);
                         if (sep_end) {
-                            char sep = zsh_flags[fi + 2];
-                            if (sep && sep != delim) {
-                                for (char *q = result_buf; *q; q++) {
-                                    if (*q == sep) *q = ' ';
+                            size_t raw_slen = (size_t)(sep_end - (zsh_flags + fi + 2));
+                            if (raw_slen > 0 && raw_slen < 32) {
+                                char sep[32];
+                                size_t slen = 0;
+                                const char *sp_src = zsh_flags + fi + 2;
+                                for (size_t si2 = 0; si2 < raw_slen && slen < sizeof(sep) - 1; si2++) {
+                                    if (interp_p && sp_src[si2] == '\\' && si2 + 1 < raw_slen) {
+                                        si2++;
+                                        if (sp_src[si2] == 'n') sep[slen++] = '\n';
+                                        else if (sp_src[si2] == 't') sep[slen++] = '\t';
+                                        else if (sp_src[si2] == 'r') sep[slen++] = '\r';
+                                        else sep[slen++] = sp_src[si2];
+                                    } else {
+                                        sep[slen++] = sp_src[si2];
+                                    }
                                 }
+                                sep[slen] = '\0';
+                                char sbuf[NTZSH_MAX_INPUT] = {0};
+                                size_t si = 0;
+                                const char *p = result_buf;
+                                while (*p && si + 1 < sizeof(sbuf)) {
+                                    if (slen > 0 && strncmp(p, sep, slen) == 0) {
+                                        sbuf[si++] = ' ';
+                                        p += slen;
+                                    } else {
+                                        sbuf[si++] = *p++;
+                                    }
+                                }
+                                sbuf[si] = '\0';
+                                strncpy(result_buf, sbuf, sizeof(result_buf) - 1);
+                                result_buf[sizeof(result_buf) - 1] = '\0';
                             }
                             fi = (size_t)(sep_end - zsh_flags);
                         }
                     } else if (zsh_flags[fi] == 'j' && zsh_flags[fi + 1] != '\0') {
+                        bool interp_p = (fi > 0 && zsh_flags[fi - 1] == 'p');
                         char delim = zsh_flags[fi + 1];
                         const char *sep_end = strchr(zsh_flags + fi + 2, delim);
                         if (sep_end) {
-                            char sep = zsh_flags[fi + 2];
-                            if (sep && sep != delim) {
-                                for (char *q = result_buf; *q; q++) {
-                                    if (*q == ' ') *q = sep;
+                            size_t raw_slen = (size_t)(sep_end - (zsh_flags + fi + 2));
+                            if (raw_slen > 0 && raw_slen < 32) {
+                                char sep[32];
+                                size_t slen = 0;
+                                const char *sp_src = zsh_flags + fi + 2;
+                                for (size_t si2 = 0; si2 < raw_slen && slen < sizeof(sep) - 1; si2++) {
+                                    if (interp_p && sp_src[si2] == '\\' && si2 + 1 < raw_slen) {
+                                        si2++;
+                                        if (sp_src[si2] == 'n') sep[slen++] = '\n';
+                                        else if (sp_src[si2] == 't') sep[slen++] = '\t';
+                                        else if (sp_src[si2] == 'r') sep[slen++] = '\r';
+                                        else sep[slen++] = sp_src[si2];
+                                    } else {
+                                        sep[slen++] = sp_src[si2];
+                                    }
                                 }
+                                sep[slen] = '\0';
+                                char jbuf[NTZSH_MAX_INPUT] = {0};
+                                size_t ji = 0;
+                                for (const char *p = result_buf; *p && ji + slen < sizeof(jbuf); p++) {
+                                    if (*p == ' ') {
+                                        memcpy(jbuf + ji, sep, slen);
+                                        ji += slen;
+                                    } else {
+                                        jbuf[ji++] = *p;
+                                    }
+                                }
+                                jbuf[ji] = '\0';
+                                strncpy(result_buf, jbuf, sizeof(result_buf) - 1);
+                                result_buf[sizeof(result_buf) - 1] = '\0';
                             }
                             fi = (size_t)(sep_end - zsh_flags);
                         }
@@ -1174,6 +1751,9 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
                         strncpy(result_buf, exp_eval, sizeof(result_buf) - 1);
                         result_buf[sizeof(result_buf) - 1] = '\0';
                     } else if (zsh_flags[fi] == 'q') {
+                        if (zsh_flags[fi + 1] == '-' || zsh_flags[fi + 1] == '+' || zsh_flags[fi + 1] == 'q') {
+                            fi++;
+                        }
                         char qbuf[NTZSH_MAX_INPUT] = {0};
                         size_t qi = 0;
                         qbuf[qi++] = '\'';
@@ -1216,18 +1796,38 @@ static void shell_expand_variables_internal(Shell *self, const char *input, char
             if (check_set) {
                 if (!var_is_set) {
                     if (val && *val != '\0') var_is_set = true;
-                    else if (!has_assoc_key && local_var_get(self, var_name) != NULL) var_is_set = true;
-                    else if (!has_assoc_key && GetEnvironmentVariableA(var_name, env_buf, sizeof(env_buf)) > 0) var_is_set = true;
+                    else {
+                        bool chk = false;
+                        shell_var_get_scalar(self, var_name, env_buf, sizeof(env_buf), &chk);
+                        if (chk) var_is_set = true;
+                    }
                 }
                 val = var_is_set ? "1" : "0";
+            } else if (self && self->opt_nounset && !var_is_set && op == '\0' && !has_nest_val &&
+                       var_name[0] != '\0' && (!val || *val == '\0') &&
+                       _stricmp(var_name, "PWD") != 0 && _stricmp(var_name, "OLDPWD") != 0 &&
+                       _stricmp(var_name, "RANDOM") != 0 && _stricmp(var_name, "SECONDS") != 0 &&
+                       _stricmp(var_name, "LINENO") != 0 && _stricmp(var_name, "EPOCHSECONDS") != 0 &&
+                       _stricmp(var_name, "EPOCHREALTIME") != 0) {
+                fprintf(stderr, "ntzsh: %s: unbound variable\n", var_name);
+                self->last_exit_code = 1;
+                if (!self->is_interactive) {
+                    self->exit_code = 1;
+                    self->running = false;
+                }
+                val = "";
             }
 
             if (val) {
-                while (*val && dst < end) *dst++ = *val++;
+                append_ifs_split(self, val, in_double, &dst, end);
             }
         } else {
             *dst++ = *src++;
         }
     }
     *dst = '\0';
+    #undef nest_val
+    #undef env_buf
+    #undef result_buf
+    free(es);
 }

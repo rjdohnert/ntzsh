@@ -465,16 +465,20 @@ int cmd_dir(Shell *self, int argc, char **argv) {
     char pattern[MAX_PATH] = "*.*";
 
     if (target_arg) {
-        char win32_buf[MAX_PATH];
+        char win32_buf[MAX_PATH] = {0};
         path_to_win32(target_arg, win32_buf, sizeof(win32_buf));
         DWORD attr = GetFileAttributesA(win32_buf);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-            GetFullPathNameA(win32_buf, sizeof(target_path), target_path, NULL);
+            DWORD fn = GetFullPathNameA(win32_buf, sizeof(target_path), target_path, NULL);
+            if (fn == 0 || fn >= sizeof(target_path)) {
+                strncpy(target_path, win32_buf, sizeof(target_path) - 1);
+                target_path[sizeof(target_path) - 1] = '\0';
+            }
         } else {
             /* Check if path has wildcard or is file */
-            char full[MAX_PATH];
-            GetFullPathNameA(win32_buf, sizeof(full), full, NULL);
-            char *last_slash = strrchr(full, '\\');
+            char full[MAX_PATH] = {0};
+            DWORD fn = GetFullPathNameA(win32_buf, sizeof(full), full, NULL);
+            char *last_slash = (fn > 0 && fn < sizeof(full)) ? strrchr(full, '\\') : NULL;
             if (last_slash) {
                 *last_slash = '\0';
                 strncpy(target_path, full, sizeof(target_path) - 1);
@@ -482,13 +486,15 @@ int cmd_dir(Shell *self, int argc, char **argv) {
                 strncpy(pattern, last_slash + 1, sizeof(pattern) - 1);
                 pattern[sizeof(pattern) - 1] = '\0';
             } else {
-                GetCurrentDirectoryA(sizeof(target_path), target_path);
+                DWORD cn = GetCurrentDirectoryA(sizeof(target_path), target_path);
+                if (cn == 0 || cn >= sizeof(target_path)) strcpy(target_path, ".");
                 strncpy(pattern, win32_buf, sizeof(pattern) - 1);
                 pattern[sizeof(pattern) - 1] = '\0';
             }
         }
     } else {
-        GetCurrentDirectoryA(sizeof(target_path), target_path);
+        DWORD cn = GetCurrentDirectoryA(sizeof(target_path), target_path);
+        if (cn == 0 || cn >= sizeof(target_path)) strcpy(target_path, ".");
     }
 
     if (!opt.bare) {

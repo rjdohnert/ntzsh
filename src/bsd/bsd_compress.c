@@ -4,6 +4,7 @@
 #include "bsd_compress.h"
 #include "bsd_builtins.h"
 #include "core/shell.h"
+#include "path/path_utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <setjmp.h>
+#include <io.h>
+#include <fcntl.h>
 #include <windows.h>
 
 /* ========================================================================= */
@@ -103,9 +106,9 @@ static int puff_stored(PuffState *s) {
     unsigned int nlen = s->in[s->incnt++];
     nlen |= ((unsigned int)s->in[s->incnt++]) << 8;
     if (nlen != (~len & 0xffff)) return -2;
-    if (s->incnt + len > s->inlen) return 2;
+    if (len > s->inlen - s->incnt) return 2;
     if (s->out != NULL) {
-        if (s->outcnt + len > s->outlen) return 1;
+        if (len > s->outlen - s->outcnt) return 1;
         memcpy(s->out + s->outcnt, s->in + s->incnt, len);
     }
     s->incnt += len;
@@ -144,13 +147,13 @@ static int puff_codes(PuffState *s, const HuffmanTable *lencode, const HuffmanTa
         } else if (symbol > 256) {
             symbol -= 257;
             if (symbol >= 29) return -10;
-            int len = lbase[symbol] + puff_bits(s, lext[symbol]);
+            unsigned int len = (unsigned int)(lbase[symbol] + puff_bits(s, lext[symbol]));
             symbol = puff_decode(s, distcode);
             if (symbol < 0 || symbol >= 30) return -10;
-            unsigned int dist = dbase[symbol] + puff_bits(s, dext[symbol]);
+            unsigned int dist = (unsigned int)(dbase[symbol] + puff_bits(s, dext[symbol]));
             if (dist > s->outcnt) return -11;
             if (s->out != NULL) {
-                if (s->outcnt + len > s->outlen) return 1;
+                if (len > s->outlen - s->outcnt) return 1;
                 while (len--) {
                     s->out[s->outcnt] = s->out[s->outcnt - dist];
                     s->outcnt++;
@@ -279,6 +282,7 @@ typedef struct BitWriter {
     size_t len;
     uint32_t bitbuf;
     int bitcnt;
+    bool error;
 } BitWriter;
 
 static void bw_init(BitWriter *bw, size_t initial_cap) {
@@ -287,16 +291,19 @@ static void bw_init(BitWriter *bw, size_t initial_cap) {
     bw->len = 0;
     bw->bitbuf = 0;
     bw->bitcnt = 0;
+    bw->error = (bw->buf == NULL);
 }
 
 static void bw_write_bits(BitWriter *bw, uint32_t val, int bits) {
+    if (bw->error) return;
     bw->bitbuf |= (val << bw->bitcnt);
     bw->bitcnt += bits;
     while (bw->bitcnt >= 8) {
         if (bw->len >= bw->cap) {
+            if (bw->cap > SIZE_MAX / 2) { bw->error = true; return; }
             size_t new_cap = bw->cap * 2;
             unsigned char *new_buf = (unsigned char *)realloc(bw->buf, new_cap);
-            if (!new_buf) return;
+            if (!new_buf) { bw->error = true; return; }
             bw->buf = new_buf;
             bw->cap = new_cap;
         }
@@ -307,11 +314,13 @@ static void bw_write_bits(BitWriter *bw, uint32_t val, int bits) {
 }
 
 static void bw_flush_bytes(BitWriter *bw) {
+    if (bw->error) return;
     if (bw->bitcnt > 0) {
         if (bw->len >= bw->cap) {
+            if (bw->cap > SIZE_MAX / 2) { bw->error = true; return; }
             size_t new_cap = bw->cap * 2;
             unsigned char *new_buf = (unsigned char *)realloc(bw->buf, new_cap);
-            if (!new_buf) return;
+            if (!new_buf) { bw->error = true; return; }
             bw->buf = new_buf;
             bw->cap = new_cap;
         }
@@ -367,9 +376,15 @@ int deflate_compress(const unsigned char *src, size_t src_len, unsigned char **o
 
     /* LZ77 match search with 4K hash table */
     #define HASH_SIZE 4096
-    int head[HASH_SIZE];
-    int prev[65536];
-    memset(head, -1, sizeof(head));
+    int *head = (int *)malloc(HASH_SIZE * sizeof(int));
+    int *prev = (int *)malloc(65536 * sizeof(int));
+    if (!head || !prev) {
+        free(head);
+        free(prev);
+        free(bw.buf);
+        return -1;
+    }
+    memset(head, -1, HASH_SIZE * sizeof(int));
 
     size_t in_pos = 0;
     while (in_pos < src_len) {
@@ -425,6 +440,12 @@ int deflate_compress(const unsigned char *src, size_t src_len, unsigned char **o
     emit_fixed_lit(&bw, 256);
     bw_flush_bytes(&bw);
 
+    free(head);
+    free(prev);
+    if (bw.error) {
+        free(bw.buf);
+        return -1;
+    }
     *out_buf = bw.buf;
     *out_len = bw.len;
     return 0;
@@ -473,20 +494,26 @@ int gzip_decompress(const unsigned char *src, size_t src_len, unsigned char **ou
 
     /* Read trailer */
     const unsigned char *trailer = src + src_len - 8;
-    uint32_t expected_crc = trailer[0] | (trailer[1] << 8) | (trailer[2] << 16) | (trailer[3] << 24);
-    uint32_t isize = trailer[4] | (trailer[5] << 8) | (trailer[6] << 16) | (trailer[7] << 24);
+    uint32_t expected_crc = (uint32_t)trailer[0] | ((uint32_t)trailer[1] << 8) | ((uint32_t)trailer[2] << 16) | ((uint32_t)trailer[3] << 24);
+    uint32_t isize = (uint32_t)trailer[4] | ((uint32_t)trailer[5] << 8) | ((uint32_t)trailer[6] << 16) | ((uint32_t)trailer[7] << 24);
 
-    /* Allocate output buffer */
+    /* Allocate output buffer (cap at 512 MiB to prevent zip-bomb OOM) */
     size_t alloc_sz = (isize > 0) ? isize : (src_len * 4);
     if (alloc_sz < 65536) alloc_sz = 65536;
+    if (alloc_sz > 512u * 1024u * 1024u) alloc_sz = 512u * 1024u * 1024u;
     unsigned char *out = (unsigned char *)malloc(alloc_sz);
+    if (!out) return -1;
     size_t actual_out = alloc_sz;
 
     int err = deflate_decompress(src + pos, def_len, out, &actual_out);
-    if (err == 1) {
+    for (int retry = 0; err == 1 && retry < 8; retry++) {
         /* Buffer was too small, double and retry */
-        alloc_sz = actual_out * 2 + 65536;
-        out = (unsigned char *)realloc(out, alloc_sz);
+        if (alloc_sz >= 512u * 1024u * 1024u) { free(out); return -1; }
+        size_t next_sz = (alloc_sz > 256u * 1024u * 1024u) ? (512u * 1024u * 1024u) : (alloc_sz * 2);
+        unsigned char *grown = (unsigned char *)realloc(out, next_sz);
+        if (!grown) { free(out); return -1; }
+        out = grown;
+        alloc_sz = next_sz;
         actual_out = alloc_sz;
         err = deflate_decompress(src + pos, def_len, out, &actual_out);
     }
@@ -494,6 +521,11 @@ int gzip_decompress(const unsigned char *src, size_t src_len, unsigned char **ou
     if (err != 0) {
         free(out);
         return err;
+    }
+
+    if ((uint32_t)actual_out != isize) {
+        free(out);
+        return -4; /* ISIZE mismatch */
     }
 
     uint32_t computed_crc = calc_crc32(out, actual_out, 0);
@@ -510,11 +542,12 @@ int gzip_decompress(const unsigned char *src, size_t src_len, unsigned char **ou
 int gzip_compress(const unsigned char *src, size_t src_len, unsigned char **out_buf, size_t *out_len) {
     unsigned char *def_data = NULL;
     size_t def_len = 0;
-    deflate_compress(src, src_len, &def_data, &def_len);
+    if (deflate_compress(src, src_len, &def_data, &def_len) != 0) return -1;
 
     /* Header (10) + def_len + Trailer (8) */
     size_t total_sz = 10 + def_len + 8;
     unsigned char *gz = (unsigned char *)malloc(total_sz);
+    if (!gz) { free(def_data); return -1; }
 
     /* 10-byte Gzip Header */
     gz[0] = 0x1f;
@@ -553,25 +586,32 @@ int gzip_compress(const unsigned char *src, size_t src_len, unsigned char **out_
 /* ========================================================================= */
 
 static int gzip_process_file(const char *path, bool decompress_mode, bool to_stdout, bool keep_orig, bool force) {
-    FILE *fp = fopen(path, "rb");
+    (void)force;
+    char win_path[MAX_PATH];
+    path_to_win32(path, win_path, sizeof(win_path));
+    FILE *fp = fopen(win_path, "rb");
     if (!fp) {
         fprintf(stderr, "gzip: %s: No such file or directory\n", path);
         return 1;
     }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    if (_fseeki64(fp, 0, SEEK_END) != 0) { fclose(fp); return 1; }
+    long long sz = _ftelli64(fp);
+    if (sz < 0 || (unsigned long long)sz > 512ULL * 1024ULL * 1024ULL || _fseeki64(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 1;
+    }
 
-    unsigned char *in_buf = (unsigned char *)malloc(sz);
+    unsigned char *in_buf = (unsigned char *)malloc(sz ? (size_t)sz : 1);
     if (!in_buf) { fclose(fp); return 1; }
-    fread(in_buf, 1, sz, fp);
+    size_t nread = fread(in_buf, 1, (size_t)sz, fp);
     fclose(fp);
+    if (nread != (size_t)sz) { free(in_buf); return 1; }
 
     unsigned char *out_buf = NULL;
     size_t out_sz = 0;
 
     if (decompress_mode) {
-        int err = gzip_decompress(in_buf, sz, &out_buf, &out_sz);
+        int err = gzip_decompress(in_buf, (size_t)sz, &out_buf, &out_sz);
         free(in_buf);
         if (err != 0) {
             fprintf(stderr, "gzip: %s: not in gzip format or corrupted\n", path);
@@ -579,38 +619,63 @@ static int gzip_process_file(const char *path, bool decompress_mode, bool to_std
         }
 
         if (to_stdout) {
+            fflush(stdout);
+            int old_mode = _setmode(_fileno(stdout), _O_BINARY);
             fwrite(out_buf, 1, out_sz, stdout);
+            fflush(stdout);
+            if (old_mode != -1) _setmode(_fileno(stdout), old_mode);
         } else {
             char out_name[MAX_PATH];
-            strncpy(out_name, path, sizeof(out_name) - 1);
+            strncpy(out_name, win_path, sizeof(out_name) - 1);
+            out_name[sizeof(out_name) - 1] = '\0';
             char *dot = strrchr(out_name, '.');
             if (dot && _stricmp(dot, ".gz") == 0) *dot = '\0';
             else strncat(out_name, ".out", sizeof(out_name) - strlen(out_name) - 1);
 
             FILE *wfp = fopen(out_name, "wb");
-            if (wfp) {
-                fwrite(out_buf, 1, out_sz, wfp);
-                fclose(wfp);
-                if (!keep_orig) DeleteFileA(path);
+            if (!wfp) {
+                fprintf(stderr, "gzip: %s: cannot open for writing\n", out_name);
+                free(out_buf);
+                return 1;
             }
+            bool ok = (fwrite(out_buf, 1, out_sz, wfp) == out_sz);
+            if (fclose(wfp) != 0) ok = false;
+            if (ok && !keep_orig) DeleteFileA(win_path);
+            if (!ok) { free(out_buf); return 1; }
         }
         free(out_buf);
     } else {
-        gzip_compress(in_buf, sz, &out_buf, &out_sz);
+        int cerr = gzip_compress(in_buf, (size_t)sz, &out_buf, &out_sz);
         free(in_buf);
+        if (cerr != 0 || !out_buf) {
+            fprintf(stderr, "gzip: compression failed for %s\n", path);
+            return 1;
+        }
 
         if (to_stdout) {
+            fflush(stdout);
+            int old_mode = _setmode(_fileno(stdout), _O_BINARY);
             fwrite(out_buf, 1, out_sz, stdout);
+            fflush(stdout);
+            if (old_mode != -1) _setmode(_fileno(stdout), old_mode);
         } else {
             char out_name[MAX_PATH];
-            snprintf(out_name, sizeof(out_name), "%s.gz", path);
+            if (snprintf(out_name, sizeof(out_name), "%s.gz", win_path) >= (int)sizeof(out_name)) {
+                free(out_buf);
+                fprintf(stderr, "gzip: output filename too long\n");
+                return 1;
+            }
 
             FILE *wfp = fopen(out_name, "wb");
-            if (wfp) {
-                fwrite(out_buf, 1, out_sz, wfp);
-                fclose(wfp);
-                if (!keep_orig) DeleteFileA(path);
+            if (!wfp) {
+                fprintf(stderr, "gzip: %s: cannot open for writing\n", out_name);
+                free(out_buf);
+                return 1;
             }
+            bool ok = (fwrite(out_buf, 1, out_sz, wfp) == out_sz);
+            if (fclose(wfp) != 0) ok = false;
+            if (ok && !keep_orig) DeleteFileA(win_path);
+            if (!ok) { free(out_buf); return 1; }
         }
         free(out_buf);
     }

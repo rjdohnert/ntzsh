@@ -273,6 +273,17 @@ def main():
         pty.send("echo CONPTY_OK\r")
         pty.wait_for("CONPTY_OK", timeout=5.0)
 
+        # 2b. Autosuggest ghost text disappears when deleting command with Backspace
+        pty.clear_output()
+        pty.send("ec")
+        pty.wait_for("CONPTY_OK", timeout=5.0)
+        pty.send("\x08")
+        time.sleep(0.1)
+        pty.clear_output()
+        pty.send("\x08")
+        bs_out = pty.wait_for("\x1b[?25h", timeout=5.0)
+        assert "CONPTY_OK" not in bs_out, f"Ghost text persisted after deleting command: {bs_out!r}"
+
         # 3. Tab completion menu + cycling + clean cancel
         pty.clear_output()
         pty.send("cd \t")

@@ -66,24 +66,26 @@ static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
 
 static bool wildcard_match(const char *pattern, const char *text) {
     if (!pattern || !text) return false;
-    while (*pattern && *text) {
+    const char *star_pat = NULL;
+    const char *star_txt = NULL;
+    while (*text) {
         if (*pattern == '*') {
-            pattern++;
+            while (*pattern == '*') pattern++;
             if (!*pattern) return true;
-            while (*text) {
-                if (wildcard_match(pattern, text)) return true;
-                text++;
-            }
-            return false;
+            star_pat = pattern;
+            star_txt = text;
         } else if (*pattern == '?' || tolower((unsigned char)*pattern) == tolower((unsigned char)*text)) {
             pattern++;
             text++;
+        } else if (star_pat) {
+            pattern = star_pat;
+            text = ++star_txt;
         } else {
             return false;
         }
     }
     while (*pattern == '*') pattern++;
-    return (*pattern == '\0' && *text == '\0');
+    return *pattern == '\0';
 }
 
 static void get_process_services(DWORD pid, char *out_svc, size_t max_len) {
@@ -142,10 +144,12 @@ static void get_process_modules(DWORD pid, char *out_mod, size_t max_len, const 
                     matched_filter = true;
                 }
             }
-            if (count > 0) strncat(out_mod, ", ", max_len - strlen(out_mod) - 1);
-            strncat(out_mod, me.szModule, max_len - strlen(out_mod) - 1);
-            count++;
-        } while (Module32Next(hSnap, &me) && strlen(out_mod) < max_len - 64);
+            if (strlen(out_mod) < max_len - 64) {
+                if (count > 0) strncat(out_mod, ", ", max_len - strlen(out_mod) - 1);
+                strncat(out_mod, me.szModule, max_len - strlen(out_mod) - 1);
+                count++;
+            }
+        } while (Module32Next(hSnap, &me));
     }
     CloseHandle(hSnap);
 
@@ -163,8 +167,11 @@ static bool parse_filter(const char *str, Filter *f) {
     char buf[256];
     strncpy(buf, str, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
-    char *end = buf + strlen(buf) - 1;
-    while (end >= buf && (*end == ' ' || *end == '"')) *end-- = '\0';
+    size_t blen = strlen(buf);
+    if (blen > 0) {
+        char *end = buf + blen - 1;
+        while (end >= buf && (*end == ' ' || *end == '"')) *end-- = '\0';
+    }
 
     char *p = buf;
     while (*p == ' ') p++;
@@ -182,8 +189,11 @@ static bool parse_filter(const char *str, Filter *f) {
 
     while (*p == ' ' || *p == '"') p++;
     char *val_start = p;
-    end = val_start + strlen(val_start) - 1;
-    while (end >= val_start && (*end == ' ' || *end == '"')) *end-- = '\0';
+    size_t vlen = strlen(val_start);
+    if (vlen > 0) {
+        char *end = val_start + vlen - 1;
+        while (end >= val_start && (*end == ' ' || *end == '"')) *end-- = '\0';
+    }
     strncpy(f->value, val_start, sizeof(f->value) - 1);
 
     static const char *valid_names[] = {
@@ -349,6 +359,8 @@ static ProcInfo *collect_processes(int *out_count, bool need_verbose, bool need_
 
             if (hProc) {
                 PROCESS_MEMORY_COUNTERS pmc;
+                ZeroMemory(&pmc, sizeof(pmc));
+                pmc.cb = sizeof(pmc);
                 if (GetProcessMemoryInfo(hProc, &pmc, sizeof(pmc))) {
                     p->mem_bytes = pmc.WorkingSetSize;
                 }
@@ -746,11 +758,23 @@ int cmd_taskkill(Shell *self, int argc, char **argv) {
             tree = true;
         } else if (_stricmp(arg, "/PID") == 0 && i + 1 < argc) {
             if (pid_count < 64) {
-                target_pids[pid_count++] = (DWORD)strtoul(argv[++i], NULL, 10);
+                char *endp = NULL;
+                unsigned long val = strtoul(argv[++i], &endp, 10);
+                if (endp == argv[i] || *endp != '\0') {
+                    fprintf(stderr, "ERROR: Invalid PID '%s'.\n", argv[i]);
+                    return 1;
+                }
+                target_pids[pid_count++] = (DWORD)val;
             }
         } else if (_strnicmp(arg, "/PID:", 5) == 0) {
             if (pid_count < 64) {
-                target_pids[pid_count++] = (DWORD)strtoul(arg + 5, NULL, 10);
+                char *endp = NULL;
+                unsigned long val = strtoul(arg + 5, &endp, 10);
+                if (endp == arg + 5 || *endp != '\0') {
+                    fprintf(stderr, "ERROR: Invalid PID '%s'.\n", arg + 5);
+                    return 1;
+                }
+                target_pids[pid_count++] = (DWORD)val;
             }
         } else if (_stricmp(arg, "/IM") == 0 && i + 1 < argc) {
             if (image_count < 64) {

@@ -17,7 +17,7 @@
 static int diff_read_line(FILE *fp, char **line, size_t *capacity) {
     if (!*line) {
         *capacity = 256;
-        *line = (char *)malloc(*capacity);
+        *line = (char *)calloc(1, *capacity);
         if (!*line) return -1;
     }
     size_t len = 0;
@@ -373,7 +373,7 @@ static int diff_two_files(const char *path1, const char *path2,
                 hunk_end++;
             }
             int hunk_term = (idx + context_lines < edit_count) ? (idx + context_lines + 1) : edit_count;
-            if (hunk_term > hunk_end) hunk_end = hunk_term;
+            hunk_end = hunk_term;
 
             /* Calculate line ranges */
             int l1_start = 0, l1_count = 0;
@@ -402,6 +402,80 @@ static int diff_two_files(const char *path1, const char *path2,
                     printf("-%s\n", df1.lines[edits[k].line1 - 1].text);
                 } else if (edits[k].op == DIFF_INS) {
                     printf("+%s\n", df2.lines[edits[k].line2 - 1].text);
+                }
+            }
+            idx = hunk_end;
+        }
+    } else if (is_context_diff) {
+        char t1[64], t2[64];
+        format_time_str(df1.mtime, t1, sizeof(t1));
+        format_time_str(df2.mtime, t2, sizeof(t2));
+
+        char p1[MAX_PATH], p2[MAX_PATH];
+        path_to_unix(path1, p1, sizeof(p1));
+        path_to_unix(path2, p2, sizeof(p2));
+
+        printf("*** %s\t%s\n", p1, t1);
+        printf("--- %s\t%s\n", p2, t2);
+
+        int idx = 0;
+        while (idx < edit_count) {
+            while (idx < edit_count && edits[idx].op == DIFF_MATCH) idx++;
+            if (idx >= edit_count) break;
+
+            int hunk_start = (idx - context_lines > 0) ? (idx - context_lines) : 0;
+            int hunk_end = idx;
+            while (hunk_end < edit_count) {
+                if (edits[hunk_end].op != DIFF_MATCH) {
+                    idx = hunk_end;
+                } else if (hunk_end - idx > context_lines * 2) {
+                    break;
+                }
+                hunk_end++;
+            }
+            int hunk_term = (idx + context_lines < edit_count) ? (idx + context_lines + 1) : edit_count;
+            hunk_end = hunk_term;
+
+            int l1_start = 0, l1_end = 0, l1_has_chg = 0;
+            int l2_start = 0, l2_end = 0, l2_has_chg = 0;
+            for (int k = hunk_start; k < hunk_end; k++) {
+                if (edits[k].op == DIFF_MATCH || edits[k].op == DIFF_DEL) {
+                    if (l1_start == 0) l1_start = edits[k].line1;
+                    l1_end = edits[k].line1;
+                    if (edits[k].op == DIFF_DEL) l1_has_chg = 1;
+                }
+                if (edits[k].op == DIFF_MATCH || edits[k].op == DIFF_INS) {
+                    if (l2_start == 0) l2_start = edits[k].line2;
+                    l2_end = edits[k].line2;
+                    if (edits[k].op == DIFF_INS) l2_has_chg = 1;
+                }
+            }
+            if (l1_start == 0) l1_start = 1;
+            if (l2_start == 0) l2_start = 1;
+
+            printf("***************\n");
+            printf("*** %d,%d ****\n", l1_start, l1_end);
+            if (l1_has_chg) {
+                for (int k = hunk_start; k < hunk_end; k++) {
+                    if (edits[k].op == DIFF_MATCH) {
+                        printf("  %s\n", df1.lines[edits[k].line1 - 1].text);
+                    } else if (edits[k].op == DIFF_DEL) {
+                        bool is_change = (k + 1 < hunk_end && edits[k + 1].op == DIFF_INS) ||
+                                         (k > hunk_start && edits[k - 1].op == DIFF_INS);
+                        printf("%c %s\n", is_change ? '!' : '-', df1.lines[edits[k].line1 - 1].text);
+                    }
+                }
+            }
+            printf("--- %d,%d ----\n", l2_start, l2_end);
+            if (l2_has_chg) {
+                for (int k = hunk_start; k < hunk_end; k++) {
+                    if (edits[k].op == DIFF_MATCH) {
+                        printf("  %s\n", df2.lines[edits[k].line2 - 1].text);
+                    } else if (edits[k].op == DIFF_INS) {
+                        bool is_change = (k + 1 < hunk_end && edits[k + 1].op == DIFF_DEL) ||
+                                         (k > hunk_start && edits[k - 1].op == DIFF_DEL);
+                        printf("%c %s\n", is_change ? '!' : '+', df2.lines[edits[k].line2 - 1].text);
+                    }
                 }
             }
             idx = hunk_end;
@@ -457,10 +531,11 @@ static int diff_two_files(const char *path1, const char *path2,
     return 1;
 }
 
-static int diff_recursive(const char *dir1, const char *dir2,
+static int diff_recursive_depth(const char *dir1, const char *dir2,
                           bool unified, int context_lines, bool is_context_diff,
                           bool ignore_case, bool ignore_all_ws, bool ignore_space_change,
-                          bool ignore_blank_lines, bool brief, bool report_identical, bool treat_absent_empty) {
+                          bool ignore_blank_lines, bool brief, bool report_identical, bool treat_absent_empty, int depth) {
+    if (depth > 64) return 0;
     char search1[MAX_PATH];
     snprintf(search1, sizeof(search1), "%s\\*", dir1);
     WIN32_FIND_DATAA fd;
@@ -478,23 +553,25 @@ static int diff_recursive(const char *dir1, const char *dir2,
             if (attr2 == INVALID_FILE_ATTRIBUTES) {
                 if (treat_absent_empty && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                     /* Create temporary empty file for diff */
-                    char empty_tmp[MAX_PATH];
-                    GetTempPathA(sizeof(empty_tmp), empty_tmp);
-                    strncat(empty_tmp, "ntzsh_empty.tmp", sizeof(empty_tmp) - strlen(empty_tmp) - 1);
-                    FILE *ef = fopen(empty_tmp, "w");
-                    if (ef) fclose(ef);
-                    int r = diff_two_files(sub1, empty_tmp, unified, context_lines, is_context_diff,
-                                          ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
-                    DeleteFileA(empty_tmp);
-                    if (r > overall_ret) overall_ret = r;
+                    char temp_dir[MAX_PATH] = {0};
+                    char empty_tmp[MAX_PATH] = {0};
+                    DWORD td = GetTempPathA(sizeof(temp_dir), temp_dir);
+                    if (td > 0 && td < sizeof(temp_dir) && GetTempFileNameA(temp_dir, "nzd", 0, empty_tmp) != 0) {
+                        int r = diff_two_files(sub1, empty_tmp, unified, context_lines, is_context_diff,
+                                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
+                        DeleteFileA(empty_tmp);
+                        if (r > overall_ret) overall_ret = r;
+                    }
                 } else {
                     printf("Only in %s: %s\n", dir1, fd.cFileName);
                     if (overall_ret == 0) overall_ret = 1;
                 }
             } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (attr2 & FILE_ATTRIBUTE_DIRECTORY)) {
-                int r = diff_recursive(sub1, sub2, unified, context_lines, is_context_diff,
-                                       ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical, treat_absent_empty);
-                if (r > overall_ret) overall_ret = r;
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !(attr2 & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    int r = diff_recursive_depth(sub1, sub2, unified, context_lines, is_context_diff,
+                                           ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical, treat_absent_empty, depth + 1);
+                    if (r > overall_ret) overall_ret = r;
+                }
             } else if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(attr2 & FILE_ATTRIBUTE_DIRECTORY)) {
                 int r = diff_two_files(sub1, sub2, unified, context_lines, is_context_diff,
                                        ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
@@ -513,10 +590,24 @@ static int diff_recursive(const char *dir1, const char *dir2,
             if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
             char sub1[MAX_PATH];
             snprintf(sub1, sizeof(sub1), "%s\\%s", dir1, fd.cFileName);
+            char sub2[MAX_PATH];
+            snprintf(sub2, sizeof(sub2), "%s\\%s", dir2, fd.cFileName);
             DWORD attr1 = GetFileAttributesA(sub1);
             if (attr1 == INVALID_FILE_ATTRIBUTES) {
-                printf("Only in %s: %s\n", dir2, fd.cFileName);
-                if (overall_ret == 0) overall_ret = 1;
+                if (treat_absent_empty && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    char temp_dir[MAX_PATH] = {0};
+                    char empty_tmp[MAX_PATH] = {0};
+                    DWORD td = GetTempPathA(sizeof(temp_dir), temp_dir);
+                    if (td > 0 && td < sizeof(temp_dir) && GetTempFileNameA(temp_dir, "nzd", 0, empty_tmp) != 0) {
+                        int r = diff_two_files(empty_tmp, sub2, unified, context_lines, is_context_diff,
+                                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
+                        DeleteFileA(empty_tmp);
+                        if (r > overall_ret) overall_ret = r;
+                    }
+                } else {
+                    printf("Only in %s: %s\n", dir2, fd.cFileName);
+                    if (overall_ret == 0) overall_ret = 1;
+                }
             }
         } while (FindNextFileA(h, &fd));
         FindClose(h);
@@ -582,6 +673,14 @@ int cmd_diff(Shell *self, int argc, char **argv) {
         return 2;
     }
 
+    if (context_lines < 0) context_lines = 0;
+
+    char win1[MAX_PATH], win2[MAX_PATH];
+    path_to_win32(path1, win1, sizeof(win1));
+    path_to_win32(path2, win2, sizeof(win2));
+    path1 = win1;
+    path2 = win2;
+
     DWORD attr1 = GetFileAttributesA(path1);
     DWORD attr2 = GetFileAttributesA(path2);
 
@@ -599,8 +698,25 @@ int cmd_diff(Shell *self, int argc, char **argv) {
             fprintf(stderr, "diff: %s: Is a directory (try -r)\n", path1);
             return 2;
         }
-        return diff_recursive(path1, path2, unified, context_lines, is_context_diff,
-                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical, treat_absent_empty);
+        return diff_recursive_depth(path1, path2, unified, context_lines, is_context_diff,
+                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical, treat_absent_empty, 0);
+    }
+
+    if ((attr1 & FILE_ATTRIBUTE_DIRECTORY) && !(attr2 & FILE_ATTRIBUTE_DIRECTORY)) {
+        const char *base = strrchr(path2, '\\');
+        base = base ? base + 1 : path2;
+        char joined[MAX_PATH];
+        snprintf(joined, sizeof(joined), "%s\\%s", path1, base);
+        return diff_two_files(joined, path2, unified, context_lines, is_context_diff,
+                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
+    }
+    if (!(attr1 & FILE_ATTRIBUTE_DIRECTORY) && (attr2 & FILE_ATTRIBUTE_DIRECTORY)) {
+        const char *base = strrchr(path1, '\\');
+        base = base ? base + 1 : path1;
+        char joined[MAX_PATH];
+        snprintf(joined, sizeof(joined), "%s\\%s", path2, base);
+        return diff_two_files(path1, joined, unified, context_lines, is_context_diff,
+                              ignore_case, ignore_all_ws, ignore_space_change, ignore_blank_lines, brief, report_identical);
     }
 
     return diff_two_files(path1, path2, unified, context_lines, is_context_diff,
@@ -688,7 +804,12 @@ int cmd_patch(Shell *self, int argc, char **argv) {
         }
     }
 
-    FILE *pfp = patch_file ? fopen(patch_file, "r") : stdin;
+    FILE *pfp = stdin;
+    if (patch_file) {
+        char win_patch[MAX_PATH];
+        path_to_win32(patch_file, win_patch, sizeof(win_patch));
+        pfp = fopen(win_patch, "r");
+    }
     if (!pfp) {
         fprintf(stderr, "patch: cannot open %s\n", patch_file);
         return 2;
@@ -733,7 +854,13 @@ int cmd_patch(Shell *self, int argc, char **argv) {
                 char *tab = strchr(fn, '\t');
                 if (tab) *tab = '\0';
                 const char *sfn = strip_path_prefix(fn, pnum);
+                if (sfn[0] == '/' || sfn[0] == '\\' || (isalpha((unsigned char)sfn[0]) && sfn[1] == ':') || strstr(sfn, "..") != NULL) {
+                    fprintf(stderr, "patch: rejecting unsafe path '%s'\n", sfn);
+                    patch_ok = false;
+                    continue;
+                }
                 strncpy(target_file, sfn, sizeof(target_file) - 1);
+                target_file[sizeof(target_file) - 1] = '\0';
             }
             continue;
         }
@@ -743,9 +870,19 @@ int cmd_patch(Shell *self, int argc, char **argv) {
                 char *tab = strchr(fn, '\t');
                 if (tab) *tab = '\0';
                 const char *sfn = strip_path_prefix(fn, pnum);
+                if (sfn[0] == '/' || sfn[0] == '\\' || (isalpha((unsigned char)sfn[0]) && sfn[1] == ':') || strstr(sfn, "..") != NULL) {
+                    fprintf(stderr, "patch: rejecting unsafe path '%s'\n", sfn);
+                    patch_ok = false;
+                    continue;
+                }
                 strncpy(target_file, sfn, sizeof(target_file) - 1);
+                target_file[sizeof(target_file) - 1] = '\0';
             }
             if (!file_loaded && target_file[0]) {
+                char win_target[MAX_PATH];
+                path_to_win32(target_file, win_target, sizeof(win_target));
+                strncpy(target_file, win_target, sizeof(target_file) - 1);
+                target_file[sizeof(target_file) - 1] = '\0';
                 if (!silent) printf("patching file %s\n", target_file);
                 if (!load_diff_file(target_file, &orig)) {
                     if (!silent) fprintf(stderr, "patch: cannot read %s\n", target_file);

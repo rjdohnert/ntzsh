@@ -34,7 +34,12 @@ static bool batch_parse_call_args(const char *text, int *out_argc, char ***out_a
             }
             if (!in_quotes && (*text == ' ' || *text == '\t')) break;
             if (len + 1 < sizeof(value)) value[len++] = *text++;
-            else return false;
+            else {
+                batch_free_args(*out_argc, *out_argv);
+                *out_argc = 0;
+                *out_argv = NULL;
+                return false;
+            }
         }
         value[len] = '\0';
         while (*text == ' ' || *text == '\t') text++;
@@ -80,10 +85,12 @@ static void batch_eval_var_expr(Shell *self, const char *raw_expr, char *result,
             snprintf(result, res_len, "%2d:%02d:%02d.%02d", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10);
             return;
         } else if (_stricmp(raw_expr, "CD") == 0) {
-            char cwd[MAX_PATH];
-            GetCurrentDirectoryA(sizeof(cwd), cwd);
-            strncpy(result, cwd, res_len - 1);
-            result[res_len - 1] = '\0';
+            char cwd[MAX_PATH] = {0};
+            DWORD cn = GetCurrentDirectoryA(sizeof(cwd), cwd);
+            if (cn > 0 && cn < sizeof(cwd)) {
+                strncpy(result, cwd, res_len - 1);
+                result[res_len - 1] = '\0';
+            }
             return;
         } else if (_stricmp(raw_expr, "CMDEXTVERSION") == 0) {
             strncpy(result, "2", res_len - 1);
@@ -93,7 +100,8 @@ static void batch_eval_var_expr(Shell *self, const char *raw_expr, char *result,
             snprintf(result, res_len, "%d", self ? self->last_exit_code : 0);
             return;
         }
-        GetEnvironmentVariableA(raw_expr, result, (DWORD)res_len);
+        DWORD en = GetEnvironmentVariableA(raw_expr, result, (DWORD)res_len);
+        if (en == 0 || en >= (DWORD)res_len) result[0] = '\0';
         return;
     }
     size_t nlen = (size_t)(colon - raw_expr);
@@ -139,7 +147,7 @@ static void batch_eval_var_expr(Shell *self, const char *raw_expr, char *result,
                 take_len = req_len;
             }
         }
-        if (start + take_len > vlen) take_len = vlen - start;
+        if (take_len > vlen - start) take_len = vlen - start;
         if (take_len < 0) take_len = 0;
         if ((size_t)take_len >= res_len) take_len = (int)res_len - 1;
         memcpy(result, full_val + start, take_len);
@@ -225,14 +233,19 @@ void batch_expand_variables(BatchContext *ctx, const char *input, char *output, 
                 int arg_idx = *p - '0';
                 src = p + 1;
                 char target_file[MAX_PATH] = {0};
+                int m_argc = ctx->call_stack ? ctx->call_stack->argc : ctx->script_argc;
+                char **m_argv = ctx->call_stack ? ctx->call_stack->argv : ctx->script_argv;
                 if (arg_idx == 0) {
                     strncpy(target_file, ctx->script_path, sizeof(target_file) - 1);
-                } else if (arg_idx <= ctx->script_argc && ctx->script_argv) {
-                    strncpy(target_file, ctx->script_argv[arg_idx - 1], sizeof(target_file) - 1);
+                } else if (arg_idx <= m_argc && m_argv && m_argv[arg_idx - 1]) {
+                    strncpy(target_file, m_argv[arg_idx - 1], sizeof(target_file) - 1);
                 }
 
-                char full[MAX_PATH];
-                GetFullPathNameA(target_file, sizeof(full), full, NULL);
+                char full[MAX_PATH] = {0};
+                if (target_file[0]) {
+                    DWORD flen = GetFullPathNameA(target_file, sizeof(full), full, NULL);
+                    if (flen == 0 || flen >= sizeof(full)) full[0] = '\0';
+                }
 
                 if (get_z) {
                     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -298,6 +311,7 @@ void batch_expand_variables(BatchContext *ctx, const char *input, char *output, 
                     fname = fname ? fname + 1 : full;
                     char copy_name[MAX_PATH];
                     strncpy(copy_name, fname, sizeof(copy_name) - 1);
+                    copy_name[sizeof(copy_name) - 1] = '\0';
                     char *dot = strrchr(copy_name, '.');
                     if (dot) *dot = '\0';
                     const char *h = copy_name;
@@ -453,6 +467,13 @@ static int batch_find_label(BatchContext *ctx, const char *label) {
 }
 
 static void batch_push_env(BatchContext *ctx, const char *arg) {
+    int depth = 0;
+    for (BatchEnvFrame *it = ctx->env_stack; it; it = it->prev) {
+        if (++depth >= 64) {
+            fprintf(stderr, "ntzsh: setlocal recursion depth limit exceeded\n");
+            return;
+        }
+    }
     BatchEnvFrame *frame = (BatchEnvFrame *)calloc(1, sizeof(BatchEnvFrame));
     if (!frame) return;
     frame->delayed_expansion = ctx->delayed_expansion;
@@ -529,26 +550,85 @@ static void batch_pop_env(BatchContext *ctx) {
     free(frame);
 }
 
-static void batch_subst_var(const char *cmd_template, char var_char, const char *val, char *out, size_t out_len) {
+static void batch_append_sh_quoted(char **dst_p, char *end, const char *val, char quote_ctx) {
+    char *dst = *dst_p;
+    const char *v = val ? val : "";
+    if (quote_ctx == '\'') {
+        while (*v && dst < end) {
+            if (*v == '\'') {
+                if (dst + 4 <= end) { memcpy(dst, "'\\''", 4); dst += 4; }
+                else break;
+            } else {
+                *dst++ = *v;
+            }
+            v++;
+        }
+    } else if (quote_ctx == '"') {
+        while (*v && dst < end) {
+            if (*v == '"' || *v == '\\' || *v == '$' || *v == '`') {
+                if (dst + 2 <= end) { *dst++ = '\\'; *dst++ = *v; }
+                else break;
+            } else {
+                *dst++ = *v;
+            }
+            v++;
+        }
+    } else {
+        if (dst < end) *dst++ = '\'';
+        while (*v && dst < end) {
+            if (*v == '\'') {
+                if (dst + 4 <= end) { memcpy(dst, "'\\''", 4); dst += 4; }
+                else break;
+            } else {
+                *dst++ = *v;
+            }
+            v++;
+        }
+        if (dst < end) *dst++ = '\'';
+    }
+    *dst_p = dst;
+}
+
+static void batch_subst_var(const char *cmd_template, char var_char, const char *val, char *out, size_t out_len, bool quote_for_sh) {
     const char *src = cmd_template;
     char *dst = out;
     char *end = out + out_len - 1;
     char vc_lower = (char)tolower((unsigned char)var_char);
+    char quote_ctx = 0;
 
     while (*src && dst < end) {
         if (*src == '%' && *(src + 1) == '%') {
             if ((char)tolower((unsigned char)*(src + 2)) == vc_lower) {
-                const char *v = val;
-                while (*v && dst < end) *dst++ = *v++;
+                if (quote_for_sh) {
+                    batch_append_sh_quoted(&dst, end, val, quote_ctx);
+                } else {
+                    const char *v = val;
+                    while (*v && dst < end) {
+                        if (*v != '\r' && *v != '\n') *dst++ = *v;
+                        v++;
+                    }
+                }
                 src += 3;
                 continue;
             }
         }
         if (*src == '%' && (char)tolower((unsigned char)*(src + 1)) == vc_lower) {
-            const char *v = val;
-            while (*v && dst < end) *dst++ = *v++;
+            if (quote_for_sh) {
+                batch_append_sh_quoted(&dst, end, val, quote_ctx);
+            } else {
+                const char *v = val;
+                while (*v && dst < end) {
+                    if (*v != '\r' && *v != '\n') *dst++ = *v;
+                    v++;
+                }
+            }
             src += 2;
             continue;
+        }
+        if (*src == '\'' && quote_ctx != '"') {
+            quote_ctx = (quote_ctx == '\'') ? 0 : '\'';
+        } else if (*src == '"' && quote_ctx != '\'') {
+            quote_ctx = (quote_ctx == '"') ? 0 : '"';
         }
         *dst++ = *src++;
     }
@@ -564,6 +644,8 @@ static void safe_append_line(char *buf, size_t max_sz, const char *line) {
     strcat(buf, "\n");
 }
 
+static int batch_count_parens(const char *line);
+
 static void batch_collect_do_block(BatchContext *ctx, const char *do_cmd, char *out_body, size_t max_body, bool *out_is_block) {
     out_body[0] = '\0';
     *out_is_block = false;
@@ -578,9 +660,18 @@ static void batch_collect_do_block(BatchContext *ctx, const char *do_cmd, char *
         int depth = 1;
         while (ctx->current_line < ctx->line_count && depth > 0) {
             char *ln = ctx->lines[ctx->current_line++];
-            while (*ln == ' ' || *ln == '\t') ln++;
-            if (*ln == ')') {
-                depth--;
+            depth += batch_count_parens(ln);
+            if (depth <= 0) {
+                const char *trimmed = ln;
+                while (*trimmed == ' ' || *trimmed == '\t') trimmed++;
+                if (*trimmed != ')') {
+                    char tmp[NTZSH_MAX_INPUT];
+                    strncpy(tmp, ln, sizeof(tmp) - 1);
+                    tmp[sizeof(tmp) - 1] = '\0';
+                    char *rp = strrchr(tmp, ')');
+                    if (rp) *rp = '\0';
+                    if (tmp[0]) safe_append_line(out_body, max_body, tmp);
+                }
                 break;
             }
             safe_append_line(out_body, max_body, ln);
@@ -592,39 +683,54 @@ static void batch_collect_do_block(BatchContext *ctx, const char *do_cmd, char *
 }
 
 static void batch_exec_for_cmd(Shell *self, BatchContext *ctx, const char *do_body, bool is_block, char var_char, const char *val, int *last_exit) {
-    char final_cmd[NTZSH_MAX_INPUT * 4];
-    batch_subst_var(do_body, var_char, val, final_cmd, sizeof(final_cmd));
+    char *final_cmd = (char *)malloc(NTZSH_MAX_INPUT * 4);
+    if (!final_cmd) {
+        *last_exit = 1;
+        return;
+    }
+    batch_subst_var(do_body, var_char, val, final_cmd, NTZSH_MAX_INPUT * 4, !is_block);
     if (is_block) {
         *last_exit = batch_engine_execute_string(self, final_cmd, ctx->script_path, ctx->script_argc, ctx->script_argv);
     } else {
         *last_exit = self->vptr->execute_line(self, final_cmd);
     }
+    free(final_cmd);
 }
 
-static void batch_for_r_walk(Shell *self, BatchContext *ctx, const char *dir, const char *pattern, char var_char, const char *do_body, bool is_block, int *last_exit) {
+static void batch_for_r_walk(Shell *self, BatchContext *ctx, const char *dir, const char *pattern, char var_char, const char *do_body, bool is_block, int *last_exit, int depth) {
+    if (depth > 64) return;
     char search_path[MAX_PATH];
-    snprintf(search_path, sizeof(search_path), "%s\\%s", dir, pattern);
+    int sn = snprintf(search_path, sizeof(search_path), "%s\\%s", dir, pattern);
+    if (sn > 0 && sn < (int)sizeof(search_path)) {
+        WIN32_FIND_DATAA fd;
+        HANDLE hFind = FindFirstFileA(search_path, &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    char full_file[MAX_PATH];
+                    int fn = snprintf(full_file, sizeof(full_file), "%s\\%s", dir, fd.cFileName);
+                    if (fn > 0 && fn < (int)sizeof(full_file)) {
+                        batch_exec_for_cmd(self, ctx, do_body, is_block, var_char, full_file, last_exit);
+                    }
+                }
+            } while (FindNextFileA(hFind, &fd));
+            FindClose(hFind);
+        }
+    }
+    sn = snprintf(search_path, sizeof(search_path), "%s\\*.*", dir);
+    if (sn <= 0 || sn >= (int)sizeof(search_path)) return;
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search_path, &fd);
     if (hFind != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                char full_file[MAX_PATH];
-                snprintf(full_file, sizeof(full_file), "%s\\%s", dir, fd.cFileName);
-                batch_exec_for_cmd(self, ctx, do_body, is_block, var_char, full_file, last_exit);
-            }
-        } while (FindNextFileA(hFind, &fd));
-        FindClose(hFind);
-    }
-    snprintf(search_path, sizeof(search_path), "%s\\*.*", dir);
-    hFind = FindFirstFileA(search_path, &fd);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
                 strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
                 char sub_dir[MAX_PATH];
-                snprintf(sub_dir, sizeof(sub_dir), "%s\\%s", dir, fd.cFileName);
-                batch_for_r_walk(self, ctx, sub_dir, pattern, var_char, do_body, is_block, last_exit);
+                int dn = snprintf(sub_dir, sizeof(sub_dir), "%s\\%s", dir, fd.cFileName);
+                if (dn > 0 && dn < (int)sizeof(sub_dir)) {
+                    batch_for_r_walk(self, ctx, sub_dir, pattern, var_char, do_body, is_block, last_exit, depth + 1);
+                }
             }
         } while (FindNextFileA(hFind, &fd));
         FindClose(hFind);
@@ -673,7 +779,23 @@ static bool batch_line_has_else_open(const char *line, const char **after_paren)
     return false;
 }
 
+static int s_batch_depth = 0;
+
+static int batch_engine_execute_string_inner(Shell *self, const char *content, const char *orig_path, int argc, char **argv);
+
 int batch_engine_execute_string(Shell *self, const char *content, const char *orig_path, int argc, char **argv) {
+    if (!self || !content) return 0;
+    if (s_batch_depth >= 12) {
+        fprintf(stderr, "ntzsh: batch block recursion depth limit exceeded\n");
+        return 1;
+    }
+    s_batch_depth++;
+    int rc = batch_engine_execute_string_inner(self, content, orig_path, argc, argv);
+    s_batch_depth--;
+    return rc;
+}
+
+static int batch_engine_execute_string_inner(Shell *self, const char *content, const char *orig_path, int argc, char **argv) {
     if (!self || !content) return 0;
 
     BatchContext ctx;
@@ -691,14 +813,32 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
         strncpy(ctx.script_dir, ctx.script_path, sizeof(ctx.script_dir) - 1);
     }
 
-    ctx.script_argc = argc;
-    ctx.script_argv = argv;
-
     /* Split script into lines */
     int capacity = 512;
     ctx.lines = (char **)malloc(capacity * sizeof(char *));
     if (!ctx.lines) return 1;
     ctx.line_count = 0;
+
+    if (argc > 0 && argv) {
+        ctx.script_argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
+        if (!ctx.script_argv) {
+            free(ctx.lines);
+            return 1;
+        }
+        for (int a = 0; a < argc; a++) {
+            ctx.script_argv[a] = argv[a] ? _strdup(argv[a]) : _strdup("");
+            if (!ctx.script_argv[a]) {
+                for (int j = 0; j < a; j++) free(ctx.script_argv[j]);
+                free(ctx.script_argv);
+                free(ctx.lines);
+                return 1;
+            }
+        }
+        ctx.script_argc = argc;
+    } else {
+        ctx.script_argc = 0;
+        ctx.script_argv = NULL;
+    }
 
     const char *p = content;
     bool split_ok = true;
@@ -752,6 +892,10 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
         fprintf(stderr, "batch: out of memory while reading script\n");
         for (int i = 0; i < ctx.line_count; i++) free(ctx.lines[i]);
         free(ctx.lines);
+        if (ctx.script_argv) {
+            for (int a = 0; a < ctx.script_argc; a++) free(ctx.script_argv[a]);
+            free(ctx.script_argv);
+        }
         return 1;
     }
 
@@ -793,31 +937,32 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
         batch_expand_variables(&ctx, raw, expanded, sizeof(expanded));
 
         if (ctx.echo_on && !suppress_echo) {
-            char cur[MAX_PATH];
-            GetCurrentDirectoryA(sizeof(cur), cur);
+            char cur[MAX_PATH] = {0};
+            DWORD cn = GetCurrentDirectoryA(sizeof(cur), cur);
+            if (cn == 0 || cn >= sizeof(cur)) strcpy(cur, ".");
             printf("%s>%s\n", cur, expanded);
             fflush(stdout);
         }
 
         /* Check batch-specific keywords */
-        if (_strnicmp(expanded, "echo off", 8) == 0) {
+        if (_strnicmp(expanded, "echo off", 8) == 0 && (expanded[8] == '\0' || expanded[8] == ' ' || expanded[8] == '\t')) {
             ctx.echo_on = false;
             continue;
         }
-        if (_strnicmp(expanded, "echo on", 7) == 0) {
+        if (_strnicmp(expanded, "echo on", 7) == 0 && (expanded[7] == '\0' || expanded[7] == ' ' || expanded[7] == '\t')) {
             ctx.echo_on = true;
             continue;
         }
         if (_strnicmp(expanded, "echo.", 5) == 0 || _strnicmp(expanded, "echo/", 5) == 0) {
-            printf("\n");
+            printf("%s\n", expanded + 5);
             fflush(stdout);
             continue;
         }
-        if (_strnicmp(expanded, "setlocal", 8) == 0) {
+        if (_strnicmp(expanded, "setlocal", 8) == 0 && (expanded[8] == '\0' || expanded[8] == ' ' || expanded[8] == '\t')) {
             batch_push_env(&ctx, expanded + 8);
             continue;
         }
-        if (_strnicmp(expanded, "endlocal", 8) == 0) {
+        if (_strnicmp(expanded, "endlocal", 8) == 0 && (expanded[8] == '\0' || expanded[8] == ' ' || expanded[8] == '\t')) {
             batch_pop_env(&ctx);
             continue;
         }
@@ -838,17 +983,22 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             if (start_idx == 0) {
                 if (*p_argc > 0 && *p_argv && (*p_argv)[0]) {
                     strncpy(ctx.script_path, (*p_argv)[0], sizeof(ctx.script_path) - 1);
+                    ctx.script_path[sizeof(ctx.script_path) - 1] = '\0';
+                    free((*p_argv)[0]);
                     for (int s = 0; s < *p_argc - 1; s++) {
                         (*p_argv)[s] = (*p_argv)[s + 1];
                     }
+                    (*p_argv)[*p_argc - 1] = NULL;
                     (*p_argc)--;
                 }
             } else if (start_idx > 0 && start_idx <= *p_argc) {
                 int shift_pos = start_idx - 1;
                 if (*p_argv && (*p_argv)[shift_pos]) {
+                    free((*p_argv)[shift_pos]);
                     for (int s = shift_pos; s < *p_argc - 1; s++) {
                         (*p_argv)[s] = (*p_argv)[s + 1];
                     }
+                    (*p_argv)[*p_argc - 1] = NULL;
                     (*p_argc)--;
                 }
             }
@@ -1049,6 +1199,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                 if (cond && then_part) {
                     char cmd_run[NTZSH_MAX_INPUT];
                     strncpy(cmd_run, then_part, sizeof(cmd_run) - 1);
+                    cmd_run[sizeof(cmd_run) - 1] = '\0';
                     char *el_pos = strstr(cmd_run, " else ");
                     if (el_pos) *el_pos = '\0';
                     last_exit = self->vptr->execute_line(self, cmd_run);
@@ -1073,6 +1224,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             }
             if (*fp == '%') fp++;
             if (*fp == '%') fp++;
+            if (!*fp) { last_exit = 1; continue; }
             char var_char = *fp++;
             while (*fp == ' ' || *fp == '\t') fp++;
             if (_strnicmp(fp, "in", 2) == 0) fp += 2;
@@ -1118,13 +1270,34 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             bool is_cmd = (target_set[0] == '\'');
             bool is_str = (target_set[0] == '"');
             FILE *pipe_fp = NULL;
+            char cmd_tmp[MAX_PATH] = {0};
             char *line_buf = (char *)malloc(NTZSH_MAX_INPUT);
 
             if (is_cmd) {
                 char cmd_clean[MAX_PATH * 2];
                 strncpy(cmd_clean, target_set + 1, sizeof(cmd_clean) - 1);
+                cmd_clean[sizeof(cmd_clean) - 1] = '\0';
                 char *endq = strrchr(cmd_clean, '\''); if (endq) *endq = '\0';
-                pipe_fp = _popen(cmd_clean, "r");
+                char tdir[MAX_PATH] = {0};
+                DWORD tdl = GetTempPathA(sizeof(tdir), tdir);
+                if (tdl > 0 && tdl < sizeof(tdir) && GetTempFileNameA(tdir, "bzf", 0, cmd_tmp) != 0) {
+                    FILE *cfp = fopen(cmd_tmp, "wb");
+                    if (cfp) {
+                        fflush(stdout);
+                        int saved_out = _dup(_fileno(stdout));
+                        if (saved_out >= 0) {
+                            _dup2(_fileno(cfp), _fileno(stdout));
+                            fclose(cfp);
+                            self->vptr->execute_line(self, cmd_clean);
+                            fflush(stdout);
+                            _dup2(saved_out, _fileno(stdout));
+                            _close(saved_out);
+                        } else {
+                            fclose(cfp);
+                        }
+                        pipe_fp = fopen(cmd_tmp, "r");
+                    }
+                }
             } else if (!is_str) {
                 char path_clean[MAX_PATH];
                 path_to_win32(target_set, path_clean, sizeof(path_clean));
@@ -1206,10 +1379,12 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                     tok_ptrs[tok_cnt++] = (max_num_tok < raw_cnt) ? raw_tokens[max_num_tok] : "";
                 }
 
-                char final_cmd[NTZSH_MAX_INPUT * 2] = {0};
+                char *final_cmd = (char *)calloc(1, NTZSH_MAX_INPUT * 2);
+                if (!final_cmd) break;
                 const char *cp = do_cmd;
                 char *cdst = final_cmd;
-                char *cend = final_cmd + sizeof(final_cmd) - 1;
+                char *cend = final_cmd + (NTZSH_MAX_INPUT * 2) - 1;
+                char quote_ctx = 0;
 
                 while (*cp && cdst < cend) {
                     if (*cp == '%' && (*(cp + 1) == '%' || isalpha((unsigned char)*(cp + 1)))) {
@@ -1218,23 +1393,26 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                         if (*chk == '%') chk++;
                         int offset = tolower((unsigned char)*chk) - tolower((unsigned char)var_char);
                         if (offset >= 0 && offset < tok_cnt && tok_ptrs[offset]) {
-                            const char *tv = tok_ptrs[offset];
-                            while (*tv && cdst < cend) *cdst++ = *tv++;
+                            batch_append_sh_quoted(&cdst, cend, tok_ptrs[offset], quote_ctx);
                             cp = chk + 1;
                             continue;
                         }
+                    }
+                    if (*cp == '\'' && quote_ctx != '"') {
+                        quote_ctx = (quote_ctx == '\'') ? 0 : '\'';
+                    } else if (*cp == '"' && quote_ctx != '\'') {
+                        quote_ctx = (quote_ctx == '"') ? 0 : '"';
                     }
                     *cdst++ = *cp++;
                 }
                 *cdst = '\0';
 
                 last_exit = self->vptr->execute_line(self, final_cmd);
+                free(final_cmd);
             }
 
-            if (pipe_fp) {
-                if (is_cmd) _pclose(pipe_fp);
-                else fclose(pipe_fp);
-            }
+            if (pipe_fp) fclose(pipe_fp);
+            if (cmd_tmp[0]) DeleteFileA(cmd_tmp);
             if (line_buf) free(line_buf);
             continue;
         }
@@ -1245,6 +1423,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             while (*fp == ' ' || *fp == '\t') fp++;
             if (*fp == '%') fp++;
             if (*fp == '%') fp++;
+            if (!*fp) { last_exit = 1; continue; }
             char var_char = *fp++;
             while (*fp == ' ' || *fp == '\t') fp++;
             if (_strnicmp(fp, "in", 2) == 0) fp += 2;
@@ -1257,25 +1436,30 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             if (_strnicmp(fp, "do", 2) == 0) fp += 2;
             while (*fp == ' ' || *fp == '\t') fp++;
 
-            char do_body[NTZSH_MAX_INPUT * 4];
+            char *do_body = (char *)malloc(NTZSH_MAX_INPUT * 4);
+            if (!do_body) { last_exit = 1; continue; }
             bool is_block = false;
-            batch_collect_do_block(&ctx, fp, do_body, sizeof(do_body), &is_block);
+            batch_collect_do_block(&ctx, fp, do_body, NTZSH_MAX_INPUT * 4, &is_block);
 
-            int start = 0, step = 1, end_val = 0;
-            char *tok1 = strtok(range_str, " ,\t");
-            char *tok2 = strtok(NULL, " ,\t");
-            char *tok3 = strtok(NULL, " ,\t");
-            if (tok1) start = atoi(tok1);
-            if (tok2) step = atoi(tok2);
-            if (tok3) end_val = atoi(tok3);
+            long long start = 0, step = 1, end_val = 0;
+            char *r_sp = NULL;
+            char *tok1 = strtok_s(range_str, " ,\t", &r_sp);
+            char *tok2 = strtok_s(NULL, " ,\t", &r_sp);
+            char *tok3 = strtok_s(NULL, " ,\t", &r_sp);
+            if (tok1) start = _strtoi64(tok1, NULL, 10);
+            if (tok2) step = _strtoi64(tok2, NULL, 10);
+            if (tok3) end_val = _strtoi64(tok3, NULL, 10);
 
             if (step != 0) {
-                for (int cur = start; (step > 0 ? (cur <= end_val) : (cur >= end_val)) && self->running; cur += step) {
+                for (long long cur = start; (step > 0 ? (cur <= end_val) : (cur >= end_val)) && self->running; ) {
                     char val_str[32];
-                    snprintf(val_str, sizeof(val_str), "%d", cur);
+                    snprintf(val_str, sizeof(val_str), "%lld", cur);
                     batch_exec_for_cmd(self, &ctx, do_body, is_block, var_char, val_str, &last_exit);
+                    if ((step > 0 && cur > LLONG_MAX - step) || (step < 0 && cur < LLONG_MIN - step)) break;
+                    cur += step;
                 }
             }
+            free(do_body);
             continue;
         }
 
@@ -1294,6 +1478,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             }
             if (*fp == '%') fp++;
             if (*fp == '%') fp++;
+            if (!*fp) { last_exit = 1; continue; }
             char var_char = *fp++;
             while (*fp == ' ' || *fp == '\t') fp++;
             if (_strnicmp(fp, "in", 2) == 0) fp += 2;
@@ -1306,15 +1491,18 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             if (_strnicmp(fp, "do", 2) == 0) fp += 2;
             while (*fp == ' ' || *fp == '\t') fp++;
 
-            char do_body[NTZSH_MAX_INPUT * 4];
+            char *do_body = (char *)malloc(NTZSH_MAX_INPUT * 4);
+            if (!do_body) { last_exit = 1; continue; }
             bool is_block = false;
-            batch_collect_do_block(&ctx, fp, do_body, sizeof(do_body), &is_block);
+            batch_collect_do_block(&ctx, fp, do_body, NTZSH_MAX_INPUT * 4, &is_block);
 
-            char *pat = strtok(target_set, " \t");
+            char *p_sp = NULL;
+            char *pat = strtok_s(target_set, " \t", &p_sp);
             while (pat && self->running) {
-                batch_for_r_walk(self, &ctx, root_dir, pat, var_char, do_body, is_block, &last_exit);
-                pat = strtok(NULL, " \t");
+                batch_for_r_walk(self, &ctx, root_dir, pat, var_char, do_body, is_block, &last_exit, 0);
+                pat = strtok_s(NULL, " \t", &p_sp);
             }
+            free(do_body);
             continue;
         }
 
@@ -1324,6 +1512,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             while (*fp == ' ' || *fp == '\t') fp++;
             if (*fp == '%') fp++;
             if (*fp == '%') fp++;
+            if (!*fp) { last_exit = 1; continue; }
             char var_char = *fp++;
             while (*fp == ' ' || *fp == '\t') fp++;
             if (_strnicmp(fp, "in", 2) == 0) fp += 2;
@@ -1336,11 +1525,13 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             if (_strnicmp(fp, "do", 2) == 0) fp += 2;
             while (*fp == ' ' || *fp == '\t') fp++;
 
-            char do_body[NTZSH_MAX_INPUT * 4];
+            char *do_body = (char *)malloc(NTZSH_MAX_INPUT * 4);
+            if (!do_body) { last_exit = 1; continue; }
             bool is_block = false;
-            batch_collect_do_block(&ctx, fp, do_body, sizeof(do_body), &is_block);
+            batch_collect_do_block(&ctx, fp, do_body, NTZSH_MAX_INPUT * 4, &is_block);
 
-            char *item = strtok(target_set, " \t");
+            char *i_sp = NULL;
+            char *item = strtok_s(target_set, " \t", &i_sp);
             while (item && self->running) {
                 if (strchr(item, '*') || strchr(item, '?')) {
                     WIN32_FIND_DATAA fd;
@@ -1357,8 +1548,9 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                 } else {
                     batch_exec_for_cmd(self, &ctx, do_body, is_block, var_char, item, &last_exit);
                 }
-                item = strtok(NULL, " \t");
+                item = strtok_s(NULL, " \t", &i_sp);
             }
+            free(do_body);
             continue;
         }
 
@@ -1368,6 +1560,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             while (*fp == ' ' || *fp == '\t') fp++;
             if (*fp == '%') fp++;
             if (*fp == '%') fp++;
+            if (!*fp) { last_exit = 1; continue; }
             char var_char = *fp++;
             while (*fp == ' ' || *fp == '\t') fp++;
             if (_strnicmp(fp, "in", 2) == 0) fp += 2;
@@ -1380,11 +1573,13 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             if (_strnicmp(fp, "do", 2) == 0) fp += 2;
             while (*fp == ' ' || *fp == '\t') fp++;
 
-            char do_body[NTZSH_MAX_INPUT * 4];
+            char *do_body = (char *)malloc(NTZSH_MAX_INPUT * 4);
+            if (!do_body) { last_exit = 1; continue; }
             bool is_block = false;
-            batch_collect_do_block(&ctx, fp, do_body, sizeof(do_body), &is_block);
+            batch_collect_do_block(&ctx, fp, do_body, NTZSH_MAX_INPUT * 4, &is_block);
 
-            char *item = strtok(target_set, " \t");
+            char *i_sp = NULL;
+            char *item = strtok_s(target_set, " \t", &i_sp);
             while (item && self->running) {
                 if (strchr(item, '*') || strchr(item, '?')) {
                     WIN32_FIND_DATAA fd;
@@ -1400,14 +1595,16 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                 } else {
                     batch_exec_for_cmd(self, &ctx, do_body, is_block, var_char, item, &last_exit);
                 }
-                item = strtok(NULL, " \t");
+                item = strtok_s(NULL, " \t", &i_sp);
             }
+            free(do_body);
             continue;
         }
 
         /* Check parenthesized block grouping: ( ... ) [> output.txt] */
         if (expanded[0] == '(') {
-            char block_body[NTZSH_MAX_INPUT * 4] = {0};
+            char *block_body = (char *)calloc(1, NTZSH_MAX_INPUT * 4);
+            if (!block_body) { last_exit = 1; continue; }
             char redir_part[NTZSH_MAX_INPUT] = {0};
             const char *inside = expanded + 1;
             while (*inside == ' ' || *inside == '\t') inside++;
@@ -1415,7 +1612,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
             char *close_paren = strrchr(inside, ')');
             if (close_paren) {
                 size_t in_len = close_paren - inside;
-                if (in_len < sizeof(block_body)) {
+                if (in_len < NTZSH_MAX_INPUT * 4) {
                     strncpy(block_body, inside, in_len);
                     block_body[in_len] = '\0';
                 }
@@ -1424,16 +1621,19 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                 if (*rp) strncpy(redir_part, rp, sizeof(redir_part) - 1);
             } else {
                 if (*inside) {
-                    safe_append_line(block_body, sizeof(block_body), inside);
+                    safe_append_line(block_body, NTZSH_MAX_INPUT * 4, inside);
                 }
                 while (ctx.current_line < ctx.line_count) {
-                    char *ln = ctx.lines[ctx.current_line++];
+                    char ln_buf[NTZSH_MAX_INPUT];
+                    strncpy(ln_buf, ctx.lines[ctx.current_line++], sizeof(ln_buf) - 1);
+                    ln_buf[sizeof(ln_buf) - 1] = '\0';
+                    char *ln = ln_buf;
                     while (*ln == ' ' || *ln == '\t') ln++;
                     char *cp = strrchr(ln, ')');
                     if (cp) {
                         *cp = '\0';
                         if (*ln) {
-                            safe_append_line(block_body, sizeof(block_body), ln);
+                            safe_append_line(block_body, NTZSH_MAX_INPUT * 4, ln);
                         }
                         const char *rp = cp + 1;
                         while (*rp == ' ' || *rp == '\t') rp++;
@@ -1443,7 +1643,7 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                         }
                         break;
                     } else {
-                        safe_append_line(block_body, sizeof(block_body), ln);
+                        safe_append_line(block_body, NTZSH_MAX_INPUT * 4, ln);
                     }
                 }
             }
@@ -1457,13 +1657,17 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
                 path_to_win32(out_file, win_path, sizeof(win_path));
                 FILE *out_fp = fopen(win_path, append ? "a" : "w");
                 if (out_fp) {
+                    fflush(stdout);
                     saved_stdout = _dup(_fileno(stdout));
-                    _dup2(_fileno(out_fp), _fileno(stdout));
+                    if (saved_stdout >= 0) {
+                        _dup2(_fileno(out_fp), _fileno(stdout));
+                    }
                     fclose(out_fp);
                 }
             }
 
             last_exit = batch_engine_execute_string(self, block_body, ctx.script_path, ctx.script_argc, ctx.script_argv);
+            free(block_body);
 
             if (saved_stdout >= 0) {
                 fflush(stdout);
@@ -1484,6 +1688,10 @@ int batch_engine_execute_string(Shell *self, const char *content, const char *or
     for (int i = 0; i < ctx.line_count; i++) free(ctx.lines[i]);
     free(ctx.lines);
     free(ctx.labels);
+    if (ctx.script_argv) {
+        for (int a = 0; a < ctx.script_argc; a++) free(ctx.script_argv[a]);
+        free(ctx.script_argv);
+    }
 
     while (ctx.call_stack) {
         BatchCallFrame *cf = ctx.call_stack;

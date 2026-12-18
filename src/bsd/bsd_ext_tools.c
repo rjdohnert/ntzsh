@@ -31,7 +31,10 @@ static long long parse_size_str(const char *str, char *prefix_op) {
         else if (unit == 'g') multiplier = 1024LL * 1024LL * 1024LL;
         else if (unit == 't') multiplier = 1024LL * 1024LL * 1024LL * 1024LL;
     }
-    return (long long)(val * multiplier);
+    double prod = val * (double)multiplier;
+    if (!(prod >= 0.0)) return 0;
+    if (prod >= (double)LLONG_MAX) return LLONG_MAX;
+    return (long long)prod;
 }
 
 int cmd_truncate(Shell *self, int argc, char **argv) {
@@ -41,7 +44,7 @@ int cmd_truncate(Shell *self, int argc, char **argv) {
     char prefix_op = '\0';
     const char *ref_file = NULL;
 
-    int file_start = 1;
+    int file_start = argc;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--no-create") == 0) {
             no_create = true;
@@ -56,9 +59,15 @@ int cmd_truncate(Shell *self, int argc, char **argv) {
             break;
         }
     }
+    if (file_start >= argc) {
+        fprintf(stderr, "usage: truncate [-c] -s [+|-|%%]size[K|M|G|T] file ...\n");
+        return 1;
+    }
 
     if (ref_file) {
-        HANDLE hr = CreateFileA(ref_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        char win_ref[MAX_PATH];
+        path_to_win32(ref_file, win_ref, sizeof(win_ref));
+        HANDLE hr = CreateFileA(win_ref, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         if (hr != INVALID_HANDLE_VALUE) {
             LARGE_INTEGER rsz;
             if (GetFileSizeEx(hr, &rsz)) {
@@ -77,11 +86,12 @@ int cmd_truncate(Shell *self, int argc, char **argv) {
     int errors = 0;
     for (int i = file_start; i < argc; i++) {
         if (!argv[i]) continue;
-        if (argv[i][0] == '-') continue;
         const char *filename = argv[i];
+        char win_file[MAX_PATH];
+        path_to_win32(filename, win_file, sizeof(win_file));
 
         DWORD creat_disp = no_create ? OPEN_EXISTING : OPEN_ALWAYS;
-        HANDLE hFile = CreateFileA(filename, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        HANDLE hFile = CreateFileA(win_file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   NULL, creat_disp, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile == INVALID_HANDLE_VALUE) {
             if (!no_create) {
@@ -96,7 +106,15 @@ int cmd_truncate(Shell *self, int argc, char **argv) {
         GetFileSizeEx(hFile, &cur_sz);
 
         LARGE_INTEGER final_sz;
-        if (prefix_op == '+') final_sz.QuadPart = cur_sz.QuadPart + target_size;
+        if (prefix_op == '+') {
+            if (target_size > LLONG_MAX - cur_sz.QuadPart) {
+                fprintf(stderr, "truncate: %s: size overflow\n", filename);
+                CloseHandle(hFile);
+                errors++;
+                continue;
+            }
+            final_sz.QuadPart = cur_sz.QuadPart + target_size;
+        }
         else if (prefix_op == '-') final_sz.QuadPart = (cur_sz.QuadPart > target_size) ? (cur_sz.QuadPart - target_size) : 0;
         else if (prefix_op == '%') {
             if (target_size > 0 && cur_sz.QuadPart % target_size != 0) {
@@ -141,10 +159,12 @@ static void format_human_size(unsigned long long sz, char *out, size_t sz_out) {
 }
 
 static void tree_walk(const char *dir_path, const char *prefix, int depth, TreeState *ts) {
+    if (depth >= 64) return;
     if (ts->max_depth > 0 && depth >= ts->max_depth) return;
 
     char search_path[MAX_PATH];
-    snprintf(search_path, sizeof(search_path), "%s\\*", dir_path);
+    int sn = snprintf(search_path, sizeof(search_path), "%s\\*", dir_path);
+    if (sn <= 0 || sn >= (int)sizeof(search_path)) return;
 
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search_path, &fd);
@@ -226,8 +246,10 @@ static void tree_walk(const char *dir_path, const char *prefix, int depth, TreeS
                 char new_prefix[MAX_PATH];
                 snprintf(new_prefix, sizeof(new_prefix), "%s%s", prefix, is_last ? "    " : "│   ");
                 char sub_path[MAX_PATH];
-                snprintf(sub_path, sizeof(sub_path), "%s\\%s", dir_path, items[i].name);
-                tree_walk(sub_path, new_prefix, depth + 1, ts);
+                int spn = snprintf(sub_path, sizeof(sub_path), "%s\\%s", dir_path, items[i].name);
+                if (spn > 0 && spn < (int)sizeof(sub_path)) {
+                    tree_walk(sub_path, new_prefix, depth + 1, ts);
+                }
             }
         } else {
             ts->total_files++;
@@ -283,7 +305,7 @@ int cmd_watch(Shell *self, int argc, char **argv) {
 
     double interval_sec = 2.0;
     bool no_title = false;
-    int cmd_idx = 1;
+    int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
@@ -301,11 +323,15 @@ int cmd_watch(Shell *self, int argc, char **argv) {
             break;
         }
     }
+    if (cmd_idx >= argc) {
+        fprintf(stderr, "usage: watch [-n seconds] [-t] command [args...]\n");
+        return 1;
+    }
 
     char command_str[NTZSH_MAX_INPUT] = {0};
+    size_t cmd_len = 0;
     for (int i = cmd_idx; i < argc; i++) {
-        if (command_str[0]) strncat(command_str, " ", sizeof(command_str) - strlen(command_str) - 1);
-        strncat(command_str, argv[i], sizeof(command_str) - strlen(command_str) - 1);
+        if (!bsd_append_shell_arg(command_str, sizeof(command_str), &cmd_len, argv[i], i > cmd_idx)) break;
     }
 
     DWORD wait_ms = (DWORD)(interval_sec * 1000.0);
@@ -314,7 +340,7 @@ int cmd_watch(Shell *self, int argc, char **argv) {
     printf("\x1b[?25l");
     fflush(stdout);
 
-    while (1) {
+    while (!self || self->running) {
         /* Clear screen & reset cursor */
         printf("\x1b[2J\x1b[H");
 
@@ -328,25 +354,28 @@ int cmd_watch(Shell *self, int argc, char **argv) {
         fflush(stdout);
 
         /* Execute command */
-        self->vptr->execute_line(self, command_str);
+        if (self && self->vptr) {
+            self->vptr->execute_line(self, command_str);
+        }
         fflush(stdout);
 
         /* Check for keyboard input to exit (ESC or 'q') */
         HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
         DWORD events = 0;
-        if (GetNumberOfConsoleInputEvents(hIn, &events) && events > 0) {
+        bool should_exit = false;
+        while (GetNumberOfConsoleInputEvents(hIn, &events) && events > 0) {
             INPUT_RECORD ir;
             DWORD read_cnt = 0;
-            if (PeekConsoleInputA(hIn, &ir, 1, &read_cnt) && read_cnt > 0) {
-                if (ir.EventType == KEY_EVENT && ir.Event.KeyEvent.bKeyDown) {
-                    char ch = ir.Event.KeyEvent.uChar.AsciiChar;
-                    if (ch == 'q' || ch == 'Q' || ch == 27 || (ch == 3)) {
-                        ReadConsoleInputA(hIn, &ir, 1, &read_cnt);
-                        break;
-                    }
+            if (!ReadConsoleInputA(hIn, &ir, 1, &read_cnt) || read_cnt == 0) break;
+            if (ir.EventType == KEY_EVENT && ir.Event.KeyEvent.bKeyDown) {
+                char ch = ir.Event.KeyEvent.uChar.AsciiChar;
+                if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3) {
+                    should_exit = true;
+                    break;
                 }
             }
         }
+        if (should_exit) break;
         Sleep(wait_ms);
     }
 
@@ -386,11 +415,13 @@ static int apply_chflags_file(const char *path, DWORD set_mask, DWORD clear_mask
     return 0;
 }
 
-static int apply_chflags_recursive(const char *dir, DWORD set_mask, DWORD clear_mask, bool unblock_stream, bool verbose) {
+static int apply_chflags_recursive_depth(const char *dir, DWORD set_mask, DWORD clear_mask, bool unblock_stream, bool verbose, int depth) {
+    if (depth > 64) return 0;
     apply_chflags_file(dir, set_mask, clear_mask, unblock_stream, verbose);
 
     char search[MAX_PATH];
-    snprintf(search, sizeof(search), "%s\\*", dir);
+    int sn = snprintf(search, sizeof(search), "%s\\*", dir);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return 0;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -398,15 +429,20 @@ static int apply_chflags_recursive(const char *dir, DWORD set_mask, DWORD clear_
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
         char sub[MAX_PATH];
-        snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
+        int fn = snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
+        if (fn <= 0 || fn >= (int)sizeof(sub)) continue;
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            apply_chflags_recursive(sub, set_mask, clear_mask, unblock_stream, verbose);
+            apply_chflags_recursive_depth(sub, set_mask, clear_mask, unblock_stream, verbose, depth + 1);
         } else {
             apply_chflags_file(sub, set_mask, clear_mask, unblock_stream, verbose);
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     return 0;
+}
+
+static int apply_chflags_recursive(const char *dir, DWORD set_mask, DWORD clear_mask, bool unblock_stream, bool verbose) {
+    return apply_chflags_recursive_depth(dir, set_mask, clear_mask, unblock_stream, verbose, 0);
 }
 
 int cmd_chflags(Shell *self, int argc, char **argv) {
@@ -511,16 +547,12 @@ int cmd_nice(Shell *self, int argc, char **argv) {
         return 0;
     }
 
+    DWORD prev_pclass = GetPriorityClass(GetCurrentProcess());
     DWORD pclass = priority_from_nice(nice_adj);
     SetPriorityClass(GetCurrentProcess(), pclass);
 
-    char sub_cmd[NTZSH_MAX_INPUT] = {0};
-    for (int i = cmd_idx; i < argc; i++) {
-        if (sub_cmd[0]) strncat(sub_cmd, " ", sizeof(sub_cmd) - strlen(sub_cmd) - 1);
-        strncat(sub_cmd, argv[i], sizeof(sub_cmd) - strlen(sub_cmd) - 1);
-    }
-    int res = self->vptr->execute_line(self, sub_cmd);
-    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    int res = shell_execute_argv(self, argc - cmd_idx, argv + cmd_idx);
+    if (prev_pclass) SetPriorityClass(GetCurrentProcess(), prev_pclass);
     return res;
 }
 
@@ -643,10 +675,16 @@ int cmd_xxd(Shell *self, int argc, char **argv) {
         const char *varname = infile ? "data" : "payload";
         fprintf(fout, "unsigned char %s[] = {\n  ", varname);
         unsigned char buf[1024];
-        if (seek > 0) fseek(fin, (long)seek, SEEK_SET);
-        size_t total = 0;
+        if (seek < 0) seek = 0;
+        if (seek > 0 && _fseeki64(fin, seek, SEEK_SET) != 0) {
+            fprintf(stderr, "xxd: seek failed\n");
+            if (fin != stdin) fclose(fin);
+            if (fout != stdout) fclose(fout);
+            return 1;
+        }
+        unsigned long long total = 0;
         int line_items = 0;
-        while (1) {
+        while (!self || self->running) {
             size_t to_read = sizeof(buf);
             if (length >= 0 && total + to_read > (size_t)length) {
                 to_read = (size_t)length - total;
@@ -665,20 +703,26 @@ int cmd_xxd(Shell *self, int argc, char **argv) {
                 line_items++;
             }
         }
-        fprintf(fout, "\n};\nunsigned int %s_len = %zu;\n", varname, total);
+        fprintf(fout, "\n};\nunsigned int %s_len = %llu;\n", varname, total);
     } else {
         if (cols <= 0 || cols > 1024) cols = 16;
-        if (seek > 0) fseek(fin, (long)seek, SEEK_SET);
+        if (seek < 0) seek = 0;
+        if (seek > 0 && _fseeki64(fin, seek, SEEK_SET) != 0) {
+            fprintf(stderr, "xxd: seek failed\n");
+            if (fin != stdin) fclose(fin);
+            if (fout != stdout) fclose(fout);
+            return 1;
+        }
         unsigned char *buf = (unsigned char *)malloc(cols);
         if (!buf) {
             if (fin != stdin) fclose(fin);
             if (fout != stdout) fclose(fout);
             return 1;
         }
-        size_t offset = (size_t)seek;
-        size_t total = 0;
+        unsigned long long offset = (unsigned long long)seek;
+        unsigned long long total = 0;
 
-        while (1) {
+        while (!self || self->running) {
             size_t to_read = cols;
             if (length >= 0 && total + to_read > (size_t)length) {
                 to_read = (size_t)length - total;
@@ -693,7 +737,7 @@ int cmd_xxd(Shell *self, int argc, char **argv) {
                 }
                 fprintf(fout, "\n");
             } else {
-                fprintf(fout, uppercase ? "%08zX: " : "%08zx: ", offset);
+                fprintf(fout, uppercase ? "%08llX: " : "%08llx: ", offset);
                 for (int i = 0; i < cols; i++) {
                     if (i < (int)rd) fprintf(fout, uppercase ? "%02X" : "%02x", buf[i]);
                     else fprintf(fout, "  ");
@@ -728,7 +772,7 @@ int cmd_shred(Shell *self, int argc, char **argv) {
     bool unlink_file = false;
     bool verbose = false;
     bool force = false;
-    int file_start = 1;
+    int file_start = argc;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) iterations = atoi(argv[++i]);
@@ -759,7 +803,13 @@ int cmd_shred(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    char chunk[65536];
+    const size_t chunk_sz = 65536;
+    char *chunk = (char *)malloc(chunk_sz);
+    if (!chunk) {
+        fprintf(stderr, "shred: out of memory\n");
+        CryptReleaseContext(hCrypt, 0);
+        return 1;
+    }
     int errors = 0;
 
     for (int i = file_start; i < argc; i++) {
@@ -802,7 +852,7 @@ int cmd_shred(Shell *self, int argc, char **argv) {
             }
             long long remaining = fsz.QuadPart;
             while (remaining > 0) {
-                DWORD to_write = (DWORD)((remaining < (long long)sizeof(chunk)) ? remaining : sizeof(chunk));
+                DWORD to_write = (DWORD)((remaining < (long long)chunk_sz) ? remaining : chunk_sz);
                 if (!CryptGenRandom(hCrypt, to_write, (BYTE *)chunk)) {
                     file_ok = false;
                     break;
@@ -824,10 +874,10 @@ int cmd_shred(Shell *self, int argc, char **argv) {
             if (verbose) printf("shred: %s: pass %d/%d (zero)...\n", filename, iterations + 1, iterations + 1);
             LARGE_INTEGER zero = {0};
             if (!SetFilePointerEx(hFile, zero, NULL, FILE_BEGIN)) file_ok = false;
-            memset(chunk, 0, sizeof(chunk));
+            memset(chunk, 0, chunk_sz);
             long long remaining = fsz.QuadPart;
             while (file_ok && remaining > 0) {
-                DWORD to_write = (DWORD)((remaining < (long long)sizeof(chunk)) ? remaining : sizeof(chunk));
+                DWORD to_write = (DWORD)((remaining < (long long)chunk_sz) ? remaining : chunk_sz);
                 DWORD written = 0;
                 if (!WriteFile(hFile, chunk, to_write, &written, NULL) || written == 0) {
                     file_ok = false;
@@ -866,6 +916,8 @@ int cmd_shred(Shell *self, int argc, char **argv) {
         }
     }
 
+    SecureZeroMemory(chunk, chunk_sz);
+    free(chunk);
     if (hCrypt) CryptReleaseContext(hCrypt, 0);
     return errors ? 1 : 0;
 }

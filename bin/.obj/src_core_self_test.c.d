@@ -4,5 +4,6 @@ bin\.obj\src_core_self_test.c.o: src\core\self_test.c \
   src\core\..\ast\ast.h src\core\..\cmd\cmd_builtins.h \
   src\core\..\bsd\bsd_builtins.h src\core\..\batch\batch_engine.h \
   src\core\..\batch\batch_parser.h src\core\job_control.h \
-  src\core\zsh_omz.h src\core\unicode_width.h src\core\azure.h \
-  src\core\..\bsd\bsd_regex.h src\core\..\bsd\bsd_jq.h
+  src\core\shell_utils.h src\core\zsh_omz.h src\core\unicode_width.h \
+  src\core\azure.h src\core\prompt.h src\core\..\bsd\bsd_regex.h \
+  src\core\..\bsd\bsd_jq.h

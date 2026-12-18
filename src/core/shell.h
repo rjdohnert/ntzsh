@@ -134,6 +134,14 @@ typedef struct CompAddItem {
     char *desc;
 } CompAddItem;
 
+typedef struct ShellVar {
+    char *name;
+    char *val;
+    bool readonly;
+    bool exported;
+    struct ShellVar *next;
+} ShellVar;
+
 typedef struct IShell IShell;
 
 typedef struct KeyBinding {
@@ -169,6 +177,7 @@ typedef struct Shell {
     char color_host[32];
     char color_cwd[32];
     char color_symbol[32];
+    bool prompt_light_bg;
     bool running;
     bool opt_autocd;
     bool opt_correct;
@@ -180,6 +189,18 @@ typedef struct Shell {
     bool opt_extended_glob;
     bool opt_ksh_arrays;
     bool opt_prompt_subst;
+    bool opt_nounset;
+    bool opt_noglob;
+    bool opt_xtrace;
+    bool opt_allexport;
+    bool opt_noclobber;
+    bool opt_sh_word_split;
+    bool suppress_errexit;
+    bool is_interactive;
+    bool in_trap;
+    int umask_val;
+    char *argv0;
+    ShellVar *shell_vars;
     bool prompt_twoline;
     bool keymap_vi;
     bool vi_insert_mode;
@@ -196,6 +217,7 @@ typedef struct Shell {
     int exit_code;
     int script_argc;
     char **script_argv;
+    bool script_argv_owned;
     CallFrame *call_stack;
     UserFunc *func_table;
     bool is_returning;
@@ -205,6 +227,13 @@ typedef struct Shell {
     char *trap_exit;
     char *trap_int;
     char *trap_term;
+    char *trap_hup;
+    char *trap_quit;
+    char *trap_err;
+    char *trap_usr1;
+    char *trap_usr2;
+    char *trap_alrm;
+    char *trap_chld;
     int pipestatus[32];
     int pipestatus_count;
     DWORD start_tick;
@@ -267,5 +296,18 @@ bool shell_set_compdef(Shell *self, const char *cmd, const char *words);
 bool shell_fork_spawn(Shell *parent, const char *command, bool background, int *out_exit_code, DWORD *out_pid);
 int shell_run_fork_child(Shell *shell, const char *pipe_handle_arg);
 int builtin_fork(Shell *self, int argc, char **argv);
+bool shell_var_is_readonly(Shell *self, const char *name);
+bool shell_var_set_readonly(Shell *self, const char *name, const char *val);
+bool shell_var_set_scalar(Shell *self, const char *name, const char *val, bool force_export);
+const char *shell_var_get_scalar(Shell *self, const char *name, char *buf, size_t buf_sz, bool *out_is_set);
+bool shell_var_unset_scalar(Shell *self, const char *name);
+void shell_vars_destroy(Shell *self);
+ShellVar *shell_vars_snapshot(Shell *self);
+void shell_vars_restore(Shell *self, ShellVar *snap);
+void shell_vars_print_posix(Shell *self, bool readonly_only);
+void shell_check_pending_traps(Shell *self);
+void shell_fire_err_trap(Shell *self, int rc);
+void shell_traps_enter_subshell(Shell *self, char *saved[10]);
+void shell_traps_leave_subshell(Shell *self, char *saved[10]);
 
 #endif /* NTZSH_SHELL_H */

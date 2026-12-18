@@ -7,8 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 
+static void help_banner(bool light, const char *title) {
+    printf("%s%s\x1b[0m\n", light ? "\x1b[1;38;2;30;41;59m" : "\x1b[1;37m", title);
+}
+
 int builtin_help(Shell *self, int argc, char **argv) {
-    (void)self;
+    const bool light = (self && self->prompt_light_bg);
     if (argc > 1) {
         const char *cmd = argv[1];
         if (_stricmp(cmd, "zmodload") == 0) {
@@ -43,7 +47,8 @@ int builtin_help(Shell *self, int argc, char **argv) {
                    "  /NOBREAK      Ignore user keystrokes (wait specified time only).\n");
             return 0;
         } else if (_stricmp(cmd, "registry") == 0) {
-            printf("\x1b[1;36mNTZSH WINDOWS REGISTRY SUBSYSTEM\x1b[0m\n\n");
+            printf("%sNTZSH WINDOWS REGISTRY SUBSYSTEM\x1b[0m\n\n",
+                   light ? "\x1b[1;38;2;0;120;135m" : "\x1b[1;36m");
             printf("Syntax:\n");
             printf("  registry read      <Hive\\Key> [ValueName]\n");
             printf("  registry write     <Hive\\Key> <ValueName> <Type> <Data>\n");
@@ -1129,10 +1134,11 @@ int builtin_help(Shell *self, int argc, char **argv) {
         }
     }
 
-    printf("\x1b[1;32mntzsh " NTZSH_VERSION " - Windows Z-Shell Clone\x1b[0m\n");
+    printf("%sntzsh " NTZSH_VERSION " - Windows Z-Shell Clone\x1b[0m\n",
+           light ? "\x1b[1;38;2;25;125;50m" : "\x1b[1;32m");
     printf("%s\n\n", NTZSH_COPYRIGHT);
 
-    printf("\x1b[1;37mZSH & POSIX BUILT-IN COMMANDS:\x1b[0m\n");
+    help_banner(light, "ZSH & POSIX BUILT-IN COMMANDS:");
     printf("  \x1b[33mcd [-L|-P] [dir|-|~|-N]\x1b[0m  Change working directory (supports / and \\, 'cd -N', 'cd old new')\n");
     printf("  \x1b[33mpushd [dir]\x1b[0m            Push directory onto directory stack\n");
     printf("  \x1b[33mpopd\x1b[0m                   Pop directory from directory stack\n");
@@ -1159,7 +1165,7 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("  \x1b[33mhelp [command]\x1b[0m         Display general or command-specific documentation\n");
     printf("  \x1b[33mexit [code]\x1b[0m            Terminate ntzsh session with status code\n\n");
 
-    printf("\x1b[1;37mJOB CONTROL & ASYNCHRONOUS EXECUTION:\x1b[0m\n");
+    help_banner(light, "JOB CONTROL & ASYNCHRONOUS EXECUTION:");
     printf("  \x1b[33mjobs [-l|-p|-r|-s] [%%n]\x1b[0m List active background and stopped jobs\n");
     printf("  \x1b[33mfg [%%job_id]\x1b[0m           Bring background or stopped job to foreground\n");
     printf("  \x1b[33mbg [%%job_id ...]\x1b[0m       Resume suspended jobs in the background\n");
@@ -1168,7 +1174,7 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("  \x1b[33m<command> &\x1b[0m            Execute command or pipeline asynchronously in background\n");
     printf("  \x1b[36m$!\x1b[0m                     PID of the most recently backgrounded process\n\n");
 
-    printf("\x1b[1;37mBSD CORE UTILITIES:\x1b[0m\n");
+    help_banner(light, "BSD CORE UTILITIES:");
     printf("  \x1b[1;34m[Process Management & Timing]\x1b[0m\n");
     printf("    \x1b[33mps [-aAefjlLuvx] [-o fmt] [-p pid]\x1b[0m Process status display (BSD aux/Windows metrics)\n");
     printf("    \x1b[33mkill [-s sig|-sig] pid ...\x1b[0m         Send signal to processes (kill -l to list signals)\n");
@@ -1293,10 +1299,11 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("    \x1b[33mvmstat [-w wait] [-c cnt]\x1b[0m          Report virtual memory, processor and paging statistics\n");
     printf("    \x1b[33mfree [-h|-m|-g|-t]\x1b[0m                 Display amount of free and used memory\n");
     printf("    \x1b[33mid / whoami / uptime\x1b[0m               User token, identity, system uptime and load\n");
+    printf("    \x1b[33mdoas [-n|-N|-s] [-u user] cmd\x1b[0m      Execute command elevated (UAC) or as another user\n");
     printf("    \x1b[33menv / printenv\x1b[0m                     Environment inspection and customized command execution\n");
     printf("    \x1b[33msleep / yes / seq / printf / cal\x1b[0m       Delay execution, sequence generation, calendar\n\n");
 
-    printf("\x1b[1;37mWINDOWS CMD.EXE BUILT-IN COMMANDS:\x1b[0m\n");
+    help_banner(light, "WINDOWS CMD.EXE BUILT-IN COMMANDS:");
     printf("  \x1b[1;34m[File Operations]\x1b[0m\n");
     printf("    \x1b[33mcopy <src> <dst>\x1b[0m     Copy files (supports wildcards, directory targets)\n");
     printf("    \x1b[33mdel / erase [/f/q/s]\x1b[0m Delete one or more files or directory contents\n");
@@ -1317,7 +1324,7 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("    \x1b[33mver\x1b[0m                  Display authentic Microsoft Windows OS version\n");
     printf("    \x1b[33mvol [drive:]\x1b[0m         Display disk volume label and serial number\n\n");
 
-    printf("\x1b[1;37mBATCH SCRIPTING & ENVIRONMENT:\x1b[0m\n");
+    help_banner(light, "BATCH SCRIPTING & ENVIRONMENT:");
     printf("  \x1b[33mset [VAR[=VAL]]\x1b[0m        Display all, prefix match ('set PRO'), or assign variables\n");
     printf("  \x1b[33mset /a <expr>\x1b[0m          Evaluate arithmetic expressions and assign results\n");
     printf("  \x1b[33mset /p VAR=<prompt>\x1b[0m    Prompt user for console input and store into variable\n");
@@ -1333,10 +1340,10 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("  \x1b[33msetlocal / endlocal\x1b[0m    Lexical environment rollback stack & delayed variable expansion (!VAR!)\n");
     printf("  \x1b[33mrem [comment]\x1b[0m          Batch script comment line\n\n");
 
-    printf("\x1b[1;37mWINDOWS REGISTRY SUBSYSTEM:\x1b[0m\n");
+    help_banner(light, "WINDOWS REGISTRY SUBSYSTEM:");
     printf("  \x1b[33mregistry <cmd> ...\x1b[0m     Read, write, delete, or list Registry keys (run 'help registry')\n\n");
 
-    printf("\x1b[1;37mSCRIPTING & MATHEMATICS:\x1b[0m\n");
+    help_banner(light, "SCRIPTING & MATHEMATICS:");
     printf("  \x1b[36m$(( expr ))\x1b[0m            IEEE 754 64-bit float math (+, -, *, /, %%, **, sin, cos, sqrt)\n");
     printf("  \x1b[36m(( expr ))\x1b[0m             Arithmetic conditional evaluation\n");
     printf("  \x1b[36mParameter Expansion\x1b[0m    ${var:-def}, ${var:=def}, ${var:+alt}, ${var:?err}, ${var:off:len}\n");
@@ -1354,7 +1361,7 @@ int builtin_help(Shell *self, int argc, char **argv) {
     printf("  \x1b[36mFunctions\x1b[0m              func() { ... } with local variables and return\n");
     printf("  \x1b[36mPath Support\x1b[0m           Native support for UNIX / (e.g. /c/Users) and Windows \\\n\n");
 
-    printf("\x1b[1;37mZSH LINE EDITOR (ZLE) & UI FEATURES:\x1b[0m\n");
+    help_banner(light, "ZSH LINE EDITOR (ZLE) & UI FEATURES:");
     printf("  \x1b[36mVi Keymap Mode\x1b[0m        'bindkey -v' with normal/insert modes, modal cursor shapes and [INS]/[NOR]\n");
     printf("  \x1b[36mBracketed Paste\x1b[0m        Safe terminal paste mode (\\x1b[?2004h) preventing premature execution\n");
     printf("  \x1b[36mMagic Space\x1b[0m            ZLE history expansion on Space (!!, !$, !^, !*, !-n, !prefix)\n");

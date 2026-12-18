@@ -28,18 +28,25 @@ static bool calc_crypto_hash(ALG_ID alg, FILE *fp, const char *str_data, unsigne
         return false;
     }
 
+    bool hash_ok = true;
     if (str_data) {
-        CryptHashData(hHash, (const BYTE *)str_data, (DWORD)strlen(str_data), 0);
+        if (!CryptHashData(hHash, (const BYTE *)str_data, (DWORD)strlen(str_data), 0)) {
+            hash_ok = false;
+        }
     } else if (fp) {
         BYTE buf[8192];
         size_t n;
         while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-            CryptHashData(hHash, buf, (DWORD)n, 0);
+            if (!CryptHashData(hHash, buf, (DWORD)n, 0)) {
+                hash_ok = false;
+                break;
+            }
         }
+        if (ferror(fp)) hash_ok = false;
     }
 
     DWORD len = *out_len;
-    bool ok = CryptGetHashParam(hHash, HP_HASHVAL, out_hash, &len, 0);
+    bool ok = hash_ok && CryptGetHashParam(hHash, HP_HASHVAL, out_hash, &len, 0);
     *out_len = len;
 
     CryptDestroyHash(hHash);
@@ -65,7 +72,7 @@ int cmd_md5(Shell *self, int argc, char **argv) {
         if (strcmp(arg, "-q") == 0) quiet = true;
         else if (strcmp(arg, "-c") == 0) check_mode = true;
         else if (strcmp(arg, "-s") == 0 && i + 1 < argc) str_input = argv[++i];
-        else if (argv[i][0] != '-') {
+        else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             if (file_count < 64) files[file_count++] = argv[i];
         }
     }
@@ -87,6 +94,7 @@ int cmd_md5(Shell *self, int argc, char **argv) {
 
     if (file_count == 0) files[file_count++] = "-";
 
+    int rc = 0;
     for (int f = 0; f < file_count; f++) {
         FILE *fp = (strcmp(files[f], "-") == 0) ? stdin : NULL;
         if (!fp) {
@@ -95,6 +103,7 @@ int cmd_md5(Shell *self, int argc, char **argv) {
             fp = fopen(win32_path, "rb");
             if (!fp) {
                 fprintf(stderr, "md5: %s: No such file or directory\n", files[f]);
+                rc = 1;
                 continue;
             }
         }
@@ -113,12 +122,14 @@ int cmd_md5(Shell *self, int argc, char **argv) {
                 print_hex_digest(digest, dlen);
                 printf("\n");
             }
+        } else {
+            rc = 1;
         }
         if (fp != stdin) fclose(fp);
     }
 
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 int cmd_sha1(Shell *self, int argc, char **argv) {
@@ -130,7 +141,7 @@ int cmd_sha1(Shell *self, int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-q") == 0) quiet = true;
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) str_input = argv[++i];
-        else if (argv[i][0] != '-') {
+        else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             if (file_count < 64) files[file_count++] = argv[i];
         }
     }
@@ -147,13 +158,18 @@ int cmd_sha1(Shell *self, int argc, char **argv) {
 
     if (file_count == 0) files[file_count++] = "-";
 
+    int rc = 0;
     for (int f = 0; f < file_count; f++) {
         FILE *fp = (strcmp(files[f], "-") == 0) ? stdin : NULL;
         if (!fp) {
             char win32_path[MAX_PATH];
             path_to_win32(files[f], win32_path, sizeof(win32_path));
             fp = fopen(win32_path, "rb");
-            if (!fp) continue;
+            if (!fp) {
+                fprintf(stderr, "sha1: %s: No such file or directory\n", files[f]);
+                rc = 1;
+                continue;
+            }
         }
         unsigned char digest[20];
         DWORD dlen = sizeof(digest);
@@ -164,11 +180,13 @@ int cmd_sha1(Shell *self, int argc, char **argv) {
                 print_hex_digest(digest, dlen);
                 printf("\n");
             }
+        } else {
+            rc = 1;
         }
         if (fp != stdin) fclose(fp);
     }
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 int cmd_sha256(Shell *self, int argc, char **argv) {
@@ -180,7 +198,7 @@ int cmd_sha256(Shell *self, int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-q") == 0) quiet = true;
         else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) str_input = argv[++i];
-        else if (argv[i][0] != '-') {
+        else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             if (file_count < 64) files[file_count++] = argv[i];
         }
     }
@@ -197,13 +215,18 @@ int cmd_sha256(Shell *self, int argc, char **argv) {
 
     if (file_count == 0) files[file_count++] = "-";
 
+    int rc = 0;
     for (int f = 0; f < file_count; f++) {
         FILE *fp = (strcmp(files[f], "-") == 0) ? stdin : NULL;
         if (!fp) {
             char win32_path[MAX_PATH];
             path_to_win32(files[f], win32_path, sizeof(win32_path));
             fp = fopen(win32_path, "rb");
-            if (!fp) continue;
+            if (!fp) {
+                fprintf(stderr, "sha256: %s: No such file or directory\n", files[f]);
+                rc = 1;
+                continue;
+            }
         }
         unsigned char digest[32];
         DWORD dlen = sizeof(digest);
@@ -214,11 +237,13 @@ int cmd_sha256(Shell *self, int argc, char **argv) {
                 print_hex_digest(digest, dlen);
                 printf("\n");
             }
+        } else {
+            rc = 1;
         }
         if (fp != stdin) fclose(fp);
     }
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 static uint32_t crc32_tab[256];
@@ -242,19 +267,24 @@ int cmd_cksum(Shell *self, int argc, char **argv) {
     char *files[64];
     int file_count = 0;
     for (int i = 1; i < argc; i++) {
-        if (argv[i][0] != '-') {
+        if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             if (file_count < 64) files[file_count++] = argv[i];
         }
     }
     if (file_count == 0) files[file_count++] = "-";
 
+    int rc = 0;
     for (int f = 0; f < file_count; f++) {
         FILE *fp = (strcmp(files[f], "-") == 0) ? stdin : NULL;
         if (!fp) {
             char win32_path[MAX_PATH];
             path_to_win32(files[f], win32_path, sizeof(win32_path));
             fp = fopen(win32_path, "rb");
-            if (!fp) continue;
+            if (!fp) {
+                fprintf(stderr, "cksum: %s: No such file or directory\n", files[f]);
+                rc = 1;
+                continue;
+            }
         }
 
         uint32_t crc = 0;
@@ -263,6 +293,12 @@ int cmd_cksum(Shell *self, int argc, char **argv) {
         while ((ch = fgetc(fp)) != EOF) {
             crc = (crc << 8) ^ crc32_tab[((crc >> 24) ^ ch) & 0xFF];
             len++;
+        }
+        if (ferror(fp)) {
+            fprintf(stderr, "cksum: %s: read error\n", files[f]);
+            if (fp != stdin) fclose(fp);
+            rc = 1;
+            continue;
         }
 
         for (unsigned long long l = len; l != 0; l >>= 8) {
@@ -276,7 +312,7 @@ int cmd_cksum(Shell *self, int argc, char **argv) {
         if (fp != stdin) fclose(fp);
     }
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 
@@ -432,7 +468,7 @@ static int run_sha_algo(Shell *self, int argc, char **argv, const char *algo_nam
         if (strcmp(arg, "-q") == 0) quiet = true;
         else if (strcmp(arg, "-r") == 0) reverse = true;
         else if (strcmp(arg, "-s") == 0 && i + 1 < argc) str_input = argv[++i];
-        else if (argv[i][0] != '-') {
+        else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             if (file_count < 64) files[file_count++] = argv[i];
         }
     }
@@ -458,6 +494,7 @@ static int run_sha_algo(Shell *self, int argc, char **argv, const char *algo_nam
 
     if (file_count == 0) files[file_count++] = "-";
 
+    int rc = 0;
     for (int f = 0; f < file_count; f++) {
         FILE *fp = (strcmp(files[f], "-") == 0) ? stdin : NULL;
         if (!fp) {
@@ -466,6 +503,7 @@ static int run_sha_algo(Shell *self, int argc, char **argv, const char *algo_nam
             fp = fopen(win32_path, "rb");
             if (!fp) {
                 fprintf(stderr, "%s: %s: No such file or directory\n", algo_name, files[f]);
+                rc = 1;
                 continue;
             }
         }
@@ -476,6 +514,12 @@ static int run_sha_algo(Shell *self, int argc, char **argv, const char *algo_nam
         size_t n;
         while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
             sha512_update(&ctx, buf, n);
+        }
+        if (ferror(fp)) {
+            fprintf(stderr, "%s: %s: read error\n", algo_name, files[f]);
+            if (fp != stdin) fclose(fp);
+            rc = 1;
+            continue;
         }
         uint8_t digest[64];
         if (is_384) sha384_final(&ctx, digest); else sha512_final(&ctx, digest);
@@ -495,7 +539,7 @@ static int run_sha_algo(Shell *self, int argc, char **argv, const char *algo_nam
         if (fp != stdin) fclose(fp);
     }
     fflush(stdout);
-    return 0;
+    return rc;
 }
 
 int cmd_sha512(Shell *self, int argc, char **argv) {

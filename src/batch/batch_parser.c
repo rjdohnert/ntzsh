@@ -70,6 +70,10 @@ int batch_builtin_set(Shell *self, int argc, char **argv) {
 
             bool err = false;
             NumberValue nv = math_eval(sub, shell_var_lookup, shell_var_set, self, &err);
+            if (err) {
+                fprintf(stderr, "Missing operand or invalid expression.\n");
+                return 1;
+            }
             last_result = (long long)math_to_double(nv);
         }
 
@@ -93,8 +97,11 @@ int batch_builtin_set(Shell *self, int argc, char **argv) {
             *eq = '\0';
             char *v = prompt_expr;
             while (*v == ' ' || *v == '\t') v++;
-            char *vend = v + strlen(v) - 1;
-            while (vend > v && (*vend == ' ' || *vend == '\t')) *vend-- = '\0';
+            size_t vlen = strlen(v);
+            if (vlen > 0) {
+                char *vend = v + vlen - 1;
+                while (vend > v && (*vend == ' ' || *vend == '\t')) *vend-- = '\0';
+            }
             printf("%s", eq + 1);
             fflush(stdout);
 

@@ -10,6 +10,23 @@
 #define NTZSH_MAX_PATH 260
 #define NTZSH_MAX_INPUT 16384
 
+typedef enum {
+    FD_REDIR_OPEN,
+    FD_REDIR_DUP,
+    FD_REDIR_CLOSE
+} FdRedirKind;
+
+typedef struct FdRedir {
+    int target_fd;
+    FdRedirKind kind;
+    int src_fd;
+    bool is_read;
+    bool is_write;
+    bool append;
+    bool clobber;
+    char file[NTZSH_MAX_PATH];
+} FdRedir;
+
 typedef struct RedirInfo {
     char stdin_file[NTZSH_MAX_PATH];
     char stdout_file[NTZSH_MAX_PATH];
@@ -22,12 +39,21 @@ typedef struct RedirInfo {
     bool has_stdout;
     bool has_stderr;
     bool has_heredoc;
+    bool heredoc_quoted;
+    bool noclobber;
+    bool clobber_stdout;
+    bool has_ordered_fds;
+    FdRedir extra_fds[32];
+    int extra_fd_count;
     char *heredoc_content;
     size_t heredoc_len;
+    size_t heredoc_cap;
 } RedirInfo;
 
 /* Dynamic pending heredoc helpers */
 void redir_set_pending_heredoc(const char *content);
+void redir_set_pending_heredoc_quoted(bool quoted);
+bool redir_get_pending_heredoc_quoted(void);
 void redir_append_pending_heredoc(const char *line, bool add_newline);
 void redir_clear_pending_heredoc(void);
 void redir_info_free(RedirInfo *info);
@@ -36,6 +62,9 @@ typedef struct RedirContext {
     int saved_stdin;
     int saved_stdout;
     int saved_stderr;
+    int saved_extra_fds[32];
+    int saved_extra_targets[32];
+    int saved_extra_count;
     bool is_active;
 } RedirContext;
 

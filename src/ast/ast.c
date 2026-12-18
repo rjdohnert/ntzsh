@@ -22,6 +22,12 @@ ASTNode *ast_create_cmd(char **argv, int argc) {
     if (!n->cmd.argv) { free(n); return NULL; }
     for (int i = 0; i < argc; i++) {
         n->cmd.argv[i] = _strdup(argv[i]);
+        if (!n->cmd.argv[i]) {
+            for (int j = 0; j < i; j++) free(n->cmd.argv[j]);
+            free(n->cmd.argv);
+            free(n);
+            return NULL;
+        }
     }
     n->cmd.argv[argc] = NULL;
     return n;
@@ -52,14 +58,23 @@ ASTNode *ast_create_for(const char *var, char **items, int item_count, ASTNode *
     n->for_loop.var_name = _strdup(var);
     n->for_loop.item_count = item_count;
     n->for_loop.items = (char **)malloc((size_t)(item_count + 1) * sizeof(char *));
-    if (!n->for_loop.items) {
+    if (!n->for_loop.var_name || !n->for_loop.items) {
         free(n->for_loop.var_name);
+        free(n->for_loop.items);
         free(n);
         ast_destroy(body);
         return NULL;
     }
     for (int i = 0; i < item_count; i++) {
         n->for_loop.items[i] = _strdup(items[i]);
+        if (!n->for_loop.items[i]) {
+            for (int j = 0; j < i; j++) free(n->for_loop.items[j]);
+            free(n->for_loop.items);
+            free(n->for_loop.var_name);
+            free(n);
+            ast_destroy(body);
+            return NULL;
+        }
     }
     n->for_loop.items[item_count] = NULL;
     n->for_loop.body = body;
@@ -87,6 +102,11 @@ ASTNode *ast_create_func(const char *name, ASTNode *body) {
     }
     n->type = AST_FUNC_DEF;
     n->func_def.name = _strdup(name);
+    if (!n->func_def.name) {
+        free(n);
+        ast_destroy(body);
+        return NULL;
+    }
     n->func_def.body = body;
     return n;
 }
@@ -195,6 +215,9 @@ void ast_destroy(ASTNode *node) {
                 ast_destroy(node->pipeline.left);
                 ast_destroy(node->pipeline.right);
                 break;
+            case AST_NOT:
+                ast_destroy(node->not_stmt.child);
+                break;
         }
         free(node);
         node = next;
@@ -206,46 +229,71 @@ void ast_destroy(ASTNode *node) {
 /* ========================================================================= */
 
 static bool glob_match(const char *pat, const char *str) {
-    while (*pat) {
+    const char *star_pat = NULL;
+    const char *star_str = NULL;
+
+    while (*str) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
             if (*pat == '\0') return true;
-            while (*str) {
-                if (glob_match(pat, str)) return true;
-                str++;
-            }
-            return glob_match(pat, str);
+            star_pat = pat;
+            star_str = str;
         } else if (*pat == '?') {
-            if (!*str) return false;
             pat++;
             str++;
         } else if (*pat == '[') {
-            pat++;
+            const char *p = pat + 1;
             bool negate = false;
-            if (*pat == '!' || *pat == '^') { negate = true; pat++; }
+            if (*p == '!' || *p == '^') { negate = true; p++; }
             bool match = false;
-            while (*pat && *pat != ']') {
-                if (*(pat + 1) == '-' && *(pat + 2) && *(pat + 2) != ']') {
-                    char start_c = *pat;
-                    char end_c = *(pat + 2);
-                    if (*str >= start_c && *str <= end_c) match = true;
-                    pat += 3;
+            while (*p && *p != ']') {
+                if (*(p + 1) == '-' && *(p + 2) && *(p + 2) != ']') {
+                    unsigned char start_c = (unsigned char)*p;
+                    unsigned char end_c = (unsigned char)*(p + 2);
+                    unsigned char sc = (unsigned char)*str;
+                    if (sc >= start_c && sc <= end_c) match = true;
+                    p += 3;
                 } else {
-                    if (*pat == *str) match = true;
-                    pat++;
+                    if (*p == *str) match = true;
+                    p++;
                 }
             }
-            if (*pat == ']') pat++;
-            if (negate ? match : !match) return false;
-            if (!*str) return false;
-            str++;
-        } else {
-            if (*pat != *str) return false;
+            if (*p != ']') {
+                if (*pat == *str) {
+                    pat++;
+                    str++;
+                } else if (star_pat) {
+                    pat = star_pat;
+                    str = ++star_str;
+                } else {
+                    return false;
+                }
+            } else {
+                p++;
+                if (negate ? match : !match) {
+                    if (star_pat) {
+                        pat = star_pat;
+                        str = ++star_str;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    pat = p;
+                    str++;
+                }
+            }
+        } else if (*pat == *str) {
             pat++;
             str++;
+        } else if (star_pat) {
+            pat = star_pat;
+            str = ++star_str;
+        } else {
+            return false;
         }
     }
-    return *str == '\0';
+    while (*pat == '*') pat++;
+    return *pat == '\0';
 }
 
 static bool case_pattern_match(const char *patterns, const char *str) {
@@ -287,19 +335,21 @@ int ast_execute(Shell *self, ASTNode *node) {
     if (!self || !node || !self->running) return 0;
     int ret = 0;
 
-    switch (node->type) {
+    while (node && self->running && !self->is_returning && !self->is_breaking && !self->is_continuing) {
+        switch (node->type) {
         case AST_RAW_LINE: {
-            if (!node->raw_line.line || !node->raw_line.line[0]) return 0;
+            if (!node->raw_line.line || !node->raw_line.line[0]) { ret = 0; break; }
             if (node->raw_line.heredoc_body) {
                 redir_set_pending_heredoc(node->raw_line.heredoc_body);
+                redir_set_pending_heredoc_quoted(node->raw_line.heredoc_quoted);
             }
             ret = self->vptr->execute_line(self, node->raw_line.line);
-            if (self->opt_errexit && ret != 0) return ret;
+            if (self->opt_errexit && !self->suppress_errexit && ret != 0) return ret;
             break;
         }
 
         case AST_COMMAND: {
-            if (node->cmd.argc == 0) return 0;
+            if (node->cmd.argc == 0) { ret = 0; break; }
             const char *cmd_name = node->cmd.argv[0];
 
             if (strcmp(cmd_name, "local") == 0 || strcmp(cmd_name, "typeset") == 0) {
@@ -343,7 +393,9 @@ int ast_execute(Shell *self, ASTNode *node) {
                     self->last_exit_code = 1;
                     return 1;
                 }
-                if (uf->body->type == AST_COMMAND && uf->body->cmd.argc == 1) {
+                if (!uf->body) {
+                    ret = 0;
+                } else if (uf->body->type == AST_COMMAND && uf->body->cmd.argc == 1) {
                     ret = ast_execute_script(self, uf->body->cmd.argv[0]);
                 } else {
                     ret = ast_execute(self, uf->body);
@@ -354,41 +406,49 @@ int ast_execute(Shell *self, ASTNode *node) {
                 return ret;
             }
 
-            char line_rebuilt[NTZSH_MAX_INPUT] = {0};
+            char *line_rebuilt = (char *)calloc(1, NTZSH_MAX_INPUT);
+            if (!line_rebuilt) {
+                self->last_exit_code = 1;
+                return 1;
+            }
             char *dst = line_rebuilt;
             for (int i = 0; i < node->cmd.argc; i++) {
                 if (i > 0) {
-                    if ((size_t)(dst - line_rebuilt) + 1 >= sizeof(line_rebuilt)) break;
+                    if ((size_t)(dst - line_rebuilt) + 1 >= NTZSH_MAX_INPUT) break;
                     *dst++ = ' ';
                 }
-                if ((size_t)(dst - line_rebuilt) + 1 >= sizeof(line_rebuilt)) break;
+                if ((size_t)(dst - line_rebuilt) + 1 >= NTZSH_MAX_INPUT) break;
                 *dst++ = '\'';
                 for (const char *src = node->cmd.argv[i]; src && *src; src++) {
                     if (*src == '\'') {
                         const char escaped_quote[] = "'\\''";
                         size_t needed = strlen(escaped_quote);
-                        if ((size_t)(dst - line_rebuilt) + needed + 1 >= sizeof(line_rebuilt)) {
+                        if ((size_t)(dst - line_rebuilt) + needed + 1 >= NTZSH_MAX_INPUT) {
+                            free(line_rebuilt);
                             self->last_exit_code = 1;
                             return 1;
                         }
                         memcpy(dst, escaped_quote, needed);
                         dst += needed;
                     } else {
-                        if ((size_t)(dst - line_rebuilt) + 2 >= sizeof(line_rebuilt)) {
+                        if ((size_t)(dst - line_rebuilt) + 2 >= NTZSH_MAX_INPUT) {
+                            free(line_rebuilt);
                             self->last_exit_code = 1;
                             return 1;
                         }
                         *dst++ = *src;
                     }
                 }
-                if ((size_t)(dst - line_rebuilt) + 1 < sizeof(line_rebuilt)) *dst++ = '\'';
+                if ((size_t)(dst - line_rebuilt) + 1 < NTZSH_MAX_INPUT) *dst++ = '\'';
             }
             *dst = '\0';
-            if (dst == line_rebuilt + sizeof(line_rebuilt) - 1) {
+            if (dst == line_rebuilt + NTZSH_MAX_INPUT - 1) {
+                free(line_rebuilt);
                 self->last_exit_code = 1;
                 return 1;
             }
             ret = shell_execute_pipeline(self, line_rebuilt);
+            free(line_rebuilt);
             break;
         }
 
@@ -430,12 +490,97 @@ int ast_execute(Shell *self, ASTNode *node) {
             exp_argv[0] = "for";
             char *exp_bufs[NTZSH_MAX_ARGS] = {0};
             for (int i = 0; i < node->for_loop.item_count && exp_argc < NTZSH_MAX_ARGS - 1; i++) {
-                char expanded[NTZSH_MAX_INPUT];
-                shell_expand_variables(self, node->for_loop.items[i], expanded, sizeof(expanded));
-                exp_bufs[i] = _strdup(expanded);
-                exp_argv[exp_argc++] = exp_bufs[i] ? exp_bufs[i] : node->for_loop.items[i];
+                const char *raw_item = node->for_loop.items[i];
+                const char *arr_name = NULL;
+                char name_buf[128] = {0};
+                if (raw_item && raw_item[0] == '$') {
+                    const char *p = raw_item + 1;
+                    if (*p == '{') {
+                        p++;
+                        size_t nl = 0;
+                        while (*p && *p != '}' && *p != '[' && nl < sizeof(name_buf) - 1) name_buf[nl++] = *p++;
+                        name_buf[nl] = '\0';
+                        if (strcmp(p, "}") == 0 || strcmp(p, "[@]}") == 0 || strcmp(p, "[*]}") == 0) {
+                            arr_name = name_buf;
+                        }
+                    } else if (isalpha((unsigned char)*p) || *p == '_') {
+                        size_t nl = 0;
+                        while (*p && (isalnum((unsigned char)*p) || *p == '_') && nl < sizeof(name_buf) - 1) name_buf[nl++] = *p++;
+                        name_buf[nl] = '\0';
+                        if (*p == '\0') arr_name = name_buf;
+                    }
+                }
+                if (raw_item && (strcmp(raw_item, "$@") == 0 || strcmp(raw_item, "${@}") == 0 ||
+                                 strcmp(raw_item, "\"$@\"") == 0 || strcmp(raw_item, "\"${@}\"") == 0)) {
+                    int pcnt = self->call_stack ? self->call_stack->argc : self->script_argc;
+                    char **pv = self->call_stack ? self->call_stack->argv : self->script_argv;
+                    for (int pi = 0; pv && pi < pcnt && exp_argc < NTZSH_MAX_ARGS - 1; pi++) {
+                        char *dup_elem = _strdup(pv[pi] ? pv[pi] : "");
+                        if (dup_elem) exp_argv[exp_argc++] = dup_elem;
+                    }
+                    continue;
+                }
+                if (arr_name && zsh_array_exists(self, arr_name)) {
+                    int alen = zsh_array_len(self, arr_name);
+                    for (int ai = 1; ai <= alen && exp_argc < NTZSH_MAX_ARGS - 1; ai++) {
+                        const char *elem = zsh_array_get_elem(self, arr_name, ai);
+                        if (elem) {
+                            char *dup_elem = _strdup(elem);
+                            if (dup_elem) {
+                                exp_argv[exp_argc++] = dup_elem;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                char *expanded = (char *)malloc(NTZSH_MAX_INPUT);
+                if (!expanded) {
+                    exp_argv[exp_argc++] = node->for_loop.items[i];
+                } else {
+                    shell_expand_variables(self, raw_item, expanded, NTZSH_MAX_INPUT);
+                    bool was_quoted = (raw_item && (raw_item[0] == '"' || raw_item[0] == '\''));
+                    if (!was_quoted && (self->opt_posix || self->opt_sh_word_split) && strchr(expanded, ' ') != NULL) {
+                        char *sp = expanded;
+                        while (*sp && exp_argc < NTZSH_MAX_ARGS - 1) {
+                            while (*sp == ' ' || *sp == '\t') sp++;
+                            if (!*sp) break;
+                            char tok_buf[NTZSH_MAX_INPUT];
+                            size_t ti = 0;
+                            bool sq = false, dq = false;
+                            while (*sp && ti < sizeof(tok_buf) - 1) {
+                                if (!sq && !dq && (*sp == ' ' || *sp == '\t')) break;
+                                if (*sp == '\'' && !dq) { sq = !sq; sp++; continue; }
+                                if (*sp == '"' && !sq) { dq = !dq; sp++; continue; }
+                                if (*sp == '\\' && !sq && sp[1]) sp++;
+                                tok_buf[ti++] = *sp++;
+                            }
+                            tok_buf[ti] = '\0';
+                            char *dup_tok = _strdup(tok_buf);
+                            if (dup_tok) exp_argv[exp_argc++] = dup_tok;
+                        }
+                        free(expanded);
+                    } else {
+                        exp_bufs[i] = expanded;
+                        exp_argv[exp_argc++] = expanded;
+                    }
+                }
             }
             exp_argv[exp_argc] = NULL;
+            /* Track array duplicates so they are freed after the loop */
+            char *arr_dups[NTZSH_MAX_ARGS] = {0};
+            int arr_dup_cnt = 0;
+            for (int k = 1; k < exp_argc; k++) {
+                bool is_buf_or_raw = false;
+                for (int i = 0; i < node->for_loop.item_count; i++) {
+                    if (exp_argv[k] == exp_bufs[i] || exp_argv[k] == node->for_loop.items[i]) {
+                        is_buf_or_raw = true;
+                        break;
+                    }
+                }
+                if (!is_buf_or_raw && arr_dup_cnt < NTZSH_MAX_ARGS) {
+                    arr_dups[arr_dup_cnt++] = exp_argv[k];
+                }
+            }
             char *glob_pool = NULL;
             zsh_expand_globs_argv(self, &exp_argc, exp_argv, &glob_pool);
             for (int i = 1; i < exp_argc && self->running && !self->is_returning; i++) {
@@ -446,23 +591,24 @@ int ast_execute(Shell *self, ASTNode *node) {
                 if (self->is_continuing) { self->is_continuing = false; }
             }
             free(glob_pool);
+            for (int i = 0; i < arr_dup_cnt; i++) free(arr_dups[i]);
             for (int i = 0; i < node->for_loop.item_count; i++) free(exp_bufs[i]);
             break;
         }
 
         case AST_FOR_ARITH: {
+            char *scratch = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!scratch) { ret = 1; break; }
             if (node->for_arith.init_expr && node->for_arith.init_expr[0]) {
                 bool err = false;
-                char exp_i[NTZSH_MAX_INPUT];
-                shell_expand_variables(self, node->for_arith.init_expr, exp_i, sizeof(exp_i));
-                math_eval(exp_i, shell_var_lookup, shell_var_set, self, &err);
+                shell_expand_variables(self, node->for_arith.init_expr, scratch, NTZSH_MAX_INPUT);
+                math_eval(scratch, shell_var_lookup, shell_var_set, self, &err);
             }
             while (self->running && !self->is_returning) {
                 if (node->for_arith.cond_expr && node->for_arith.cond_expr[0]) {
                     bool err = false;
-                    char exp_c[NTZSH_MAX_INPUT];
-                    shell_expand_variables(self, node->for_arith.cond_expr, exp_c, sizeof(exp_c));
-                    NumberValue nv = math_eval(exp_c, shell_var_lookup, shell_var_set, self, &err);
+                    shell_expand_variables(self, node->for_arith.cond_expr, scratch, NTZSH_MAX_INPUT);
+                    NumberValue nv = math_eval(scratch, shell_var_lookup, shell_var_set, self, &err);
                     bool truth = (nv.type == NUM_FLOAT) ? (nv.fval != 0.0) : (nv.ival != 0);
                     if (!truth || err) break;
                 }
@@ -471,11 +617,11 @@ int ast_execute(Shell *self, ASTNode *node) {
                 if (self->is_continuing) { self->is_continuing = false; }
                 if (node->for_arith.step_expr && node->for_arith.step_expr[0]) {
                     bool err = false;
-                    char exp_s[NTZSH_MAX_INPUT];
-                    shell_expand_variables(self, node->for_arith.step_expr, exp_s, sizeof(exp_s));
-                    math_eval(exp_s, shell_var_lookup, shell_var_set, self, &err);
+                    shell_expand_variables(self, node->for_arith.step_expr, scratch, NTZSH_MAX_INPUT);
+                    math_eval(scratch, shell_var_lookup, shell_var_set, self, &err);
                 }
             }
+            free(scratch);
             break;
         }
 
@@ -492,10 +638,13 @@ int ast_execute(Shell *self, ASTNode *node) {
                 if (!fgets(input_line, sizeof(input_line), stdin)) break;
                 int choice = atoi(input_line);
                 if (choice >= 1 && choice <= node->for_loop.item_count) {
-                    SetEnvironmentVariableA(node->for_loop.var_name, node->for_loop.items[choice - 1]);
+                    const char *sel = node->for_loop.items[choice - 1];
+                    SetEnvironmentVariableA(node->for_loop.var_name, sel);
+                    if (self->call_stack) local_var_set(self, node->for_loop.var_name, sel);
                     SetEnvironmentVariableA("REPLY", input_line);
                 } else {
                     SetEnvironmentVariableA(node->for_loop.var_name, "");
+                    if (self->call_stack) local_var_set(self, node->for_loop.var_name, "");
                     SetEnvironmentVariableA("REPLY", input_line);
                 }
                 ret = ast_execute(self, node->for_loop.body);
@@ -506,9 +655,10 @@ int ast_execute(Shell *self, ASTNode *node) {
         }
 
         case AST_CASE: {
-            char expanded_word[NTZSH_MAX_INPUT] = {0};
+            char *expanded_word = (char *)calloc(1, NTZSH_MAX_INPUT);
+            if (!expanded_word) { ret = 1; break; }
             if (node->case_stmt.word) {
-                shell_expand_variables(self, node->case_stmt.word, expanded_word, sizeof(expanded_word));
+                shell_expand_variables(self, node->case_stmt.word, expanded_word, NTZSH_MAX_INPUT);
             }
             bool matched = false;
             bool fallthrough = false;
@@ -523,6 +673,7 @@ int ast_execute(Shell *self, ASTNode *node) {
                     fallthrough = false;
                 }
             }
+            free(expanded_word);
             break;
         }
 
@@ -562,9 +713,11 @@ int ast_execute(Shell *self, ASTNode *node) {
 
         case AST_ARITH: {
             bool err = false;
-            char expanded_expr[NTZSH_MAX_INPUT];
-            shell_expand_variables(self, node->arith.expr, expanded_expr, sizeof(expanded_expr));
+            char *expanded_expr = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!expanded_expr) { ret = 1; break; }
+            shell_expand_variables(self, node->arith.expr, expanded_expr, NTZSH_MAX_INPUT);
             NumberValue nv = math_eval(expanded_expr, shell_var_lookup, shell_var_set, self, &err);
+            free(expanded_expr);
             bool truth = (nv.type == NUM_FLOAT) ? (nv.fval != 0.0) : (nv.ival != 0);
             ret = (truth && !err) ? 0 : 1;
             self->last_exit_code = ret;
@@ -586,10 +739,16 @@ int ast_execute(Shell *self, ASTNode *node) {
         }
 
         case AST_REDIR: {
-            char expanded[NTZSH_MAX_INPUT];
-            char preproc[NTZSH_MAX_INPUT];
-            shell_expand_variables(self, node->redir.redir_str ? node->redir.redir_str : "", expanded, sizeof(expanded));
-            redir_preprocess(expanded, preproc, sizeof(preproc));
+            char *expanded = (char *)malloc(NTZSH_MAX_INPUT);
+            char *preproc = (char *)malloc(NTZSH_MAX_INPUT);
+            if (!expanded || !preproc) {
+                free(expanded);
+                free(preproc);
+                ret = 1;
+                break;
+            }
+            shell_expand_variables(self, node->redir.redir_str ? node->redir.redir_str : "", expanded, NTZSH_MAX_INPUT);
+            redir_preprocess(expanded, preproc, NTZSH_MAX_INPUT);
 
             char *rargv[65];
             int rargc = 0;
@@ -614,16 +773,24 @@ int ast_execute(Shell *self, ASTNode *node) {
             }
             rargv[rargc] = NULL;
 
+            char *orig_ptrs[65];
+            int orig_rargc = rargc;
+            for (int i = 0; i < orig_rargc; i++) orig_ptrs[i] = rargv[i];
+
             RedirInfo rinfo;
             RedirContext rctx;
             if (!redir_extract(&rargc, rargv, &rinfo) || !redir_apply_crt(&rinfo, &rctx)) {
                 redir_info_free(&rinfo);
-                for (int i = 0; i < rargc; i++) free(rargv[i]);
+                for (int i = 0; i < orig_rargc; i++) free(orig_ptrs[i]);
+                free(expanded);
+                free(preproc);
                 ret = 1;
                 break;
             }
             redir_info_free(&rinfo);
-            for (int i = 0; i < rargc; i++) free(rargv[i]);
+            for (int i = 0; i < orig_rargc; i++) free(orig_ptrs[i]);
+            free(expanded);
+            free(preproc);
             ret = ast_execute(self, node->redir.inner);
             redir_restore_crt(&rctx);
             break;
@@ -635,15 +802,20 @@ int ast_execute(Shell *self, ASTNode *node) {
                 ret = 1;
                 break;
             }
+            int lret = 0, rret = 1;
             RedirInfo linfo;
             RedirContext lctx;
             memset(&linfo, 0, sizeof(linfo));
             linfo.has_stdout = true;
             strncpy(linfo.stdout_file, tfile, sizeof(linfo.stdout_file) - 1);
             if (redir_apply_crt(&linfo, &lctx)) {
-                ast_execute(self, node->pipeline.left);
+                lret = ast_execute(self, node->pipeline.left);
                 fflush(stdout);
                 redir_restore_crt(&lctx);
+            } else {
+                DeleteFileA(tfile);
+                ret = 1;
+                break;
             }
 
             RedirInfo rinfo;
@@ -652,18 +824,33 @@ int ast_execute(Shell *self, ASTNode *node) {
             rinfo.has_stdin = true;
             strncpy(rinfo.stdin_file, tfile, sizeof(rinfo.stdin_file) - 1);
             if (redir_apply_crt(&rinfo, &rctx)) {
-                ret = ast_execute(self, node->pipeline.right);
+                rret = ast_execute(self, node->pipeline.right);
                 redir_restore_crt(&rctx);
             } else {
-                ret = 1;
+                rret = 1;
             }
+            self->pipestatus[0] = lret;
+            self->pipestatus[1] = rret;
+            self->pipestatus_count = 2;
+            ret = self->opt_pipefail ? ((rret != 0) ? rret : lret) : rret;
             DeleteFileA(tfile);
             break;
         }
-    }
 
-    if (node->next && !self->is_returning && !self->is_breaking && !self->is_continuing) {
-        ret = ast_execute(self, node->next);
+        case AST_NOT: {
+            bool prev_sup = self->suppress_errexit;
+            self->suppress_errexit = true;
+            int inner_ret = ast_execute(self, node->not_stmt.child);
+            self->suppress_errexit = prev_sup;
+            ret = (inner_ret == 0) ? 1 : 0;
+            break;
+        }
+    }
+        self->last_exit_code = ret;
+        shell_check_pending_traps(self);
+        if (ret != 0) shell_fire_err_trap(self, ret);
+        if (self->is_returning || self->is_breaking || self->is_continuing) break;
+        node = node->next;
     }
 
     self->last_exit_code = ret;
@@ -731,6 +918,7 @@ static void ast_tokenize(const char *src, AstTokenList *out) {
     const char *p = src ? src : "";
     char pending_delim[128] = {0};
     bool pending_strip_tabs = false;
+    bool pending_quoted = false;
     bool expecting_delim = false;
 
     while (*p) {
@@ -762,9 +950,10 @@ static void ast_tokenize(const char *src, AstTokenList *out) {
                         strcat(hbody, "\n");
                     }
                 }
-                tok_push(out, ATOK_HEREDOC, hbody, true);
+                tok_push(out, ATOK_HEREDOC, hbody, pending_quoted);
                 pending_delim[0] = '\0';
                 pending_strip_tabs = false;
+                pending_quoted = false;
                 expecting_delim = false;
             }
             tok_push(out, ATOK_NEWLINE, "\n", false);
@@ -797,7 +986,8 @@ static void ast_tokenize(const char *src, AstTokenList *out) {
         bool was_quoted = false;
 
         while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ';' && w < wend) {
-            if ((p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|') || *p == '|' ||
+            if ((p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|') ||
+                (*p == '|' && !(w > word && *(w - 1) == '>')) ||
                 (p[0] == ')' && p[1] == ')') || (*p == '{' && w == word) || (*p == '}' && w == word)) {
                 break;
             }
@@ -839,11 +1029,13 @@ static void ast_tokenize(const char *src, AstTokenList *out) {
             if (expecting_delim && pending_delim[0] == '\0') {
                 size_t wl = strlen(word);
                 if ((word[0] == '\'' || word[0] == '"') && wl >= 2 && word[wl - 1] == word[0]) {
+                    pending_quoted = true;
                     size_t dl = wl - 2;
                     if (dl >= sizeof(pending_delim)) dl = sizeof(pending_delim) - 1;
                     memcpy(pending_delim, word + 1, dl);
                     pending_delim[dl] = '\0';
                 } else {
+                    pending_quoted = false;
                     strncpy(pending_delim, word, sizeof(pending_delim) - 1);
                     pending_delim[sizeof(pending_delim) - 1] = '\0';
                 }
@@ -882,9 +1074,12 @@ typedef struct AstParser {
     AstToken *toks;
     int count;
     int pos;
+    int depth;
 } AstParser;
 
 static AstToken *p_peek(AstParser *P) {
+    static AstToken eof_tok = { .kind = ATOK_EOF, .text = "" };
+    if (!P || !P->toks || P->count <= 0) return &eof_tok;
     return (P->pos < P->count) ? &P->toks[P->pos] : &P->toks[P->count - 1];
 }
 
@@ -922,6 +1117,8 @@ static void p_skip_sep(AstParser *P) {
 static ASTNode *parse_list(AstParser *P, const char **stops, int stop_cnt);
 
 static ASTNode *parse_if(AstParser *P) {
+    if (P->depth >= 128) return NULL;
+    P->depth++;
     p_next(P); /* consume 'if' */
     const char *then_stop[] = { "then" };
     ASTNode *cond = parse_list(P, then_stop, 1);
@@ -941,6 +1138,7 @@ static ASTNode *parse_if(AstParser *P) {
     } else if (p_is_kw(P, "fi")) {
         p_next(P);
     }
+    P->depth--;
     return ast_create_if(cond, then_br, else_br);
 }
 
@@ -1056,6 +1254,7 @@ static ASTNode *parse_case(AstParser *P) {
     const char *esac_stop[] = { "esac" };
 
     while (p_peek(P)->kind != ATOK_EOF && !p_is_kw(P, "esac")) {
+        int arm_pos = P->pos;
         char pat_str[NTZSH_MAX_INPUT] = {0};
         while ((p_peek(P)->kind == ATOK_WORD || p_peek(P)->kind == ATOK_PIPE) && !p_is_kw(P, "esac")) {
             AstToken *pt = p_next(P);
@@ -1083,6 +1282,7 @@ static ASTNode *parse_case(AstParser *P) {
         arms[arm_count].body = body;
         arms[arm_count].fallthrough = fall;
         arm_count++;
+        if (P->pos == arm_pos) p_next(P);
     }
     if (p_is_kw(P, "esac")) p_next(P);
 
@@ -1101,6 +1301,8 @@ static ASTNode *parse_case(AstParser *P) {
 }
 
 static ASTNode *parse_brace_block(AstParser *P) {
+    if (P->depth >= 128) return NULL;
+    P->depth++;
     p_next(P); /* consume '{' */
     ASTNode *try_body = parse_list(P, NULL, 0);
     if (p_peek(P)->kind == ATOK_RBRACE) p_next(P);
@@ -1108,6 +1310,7 @@ static ASTNode *parse_brace_block(AstParser *P) {
     if (p_is_kw(P, "always")) {
         p_next(P);
         ASTNode *always_body = (p_peek(P)->kind == ATOK_LBRACE) ? parse_brace_block(P) : NULL;
+        P->depth--;
         ASTNode *n = (ASTNode *)calloc(1, sizeof(ASTNode));
         if (!n) { ast_destroy(try_body); ast_destroy(always_body); return NULL; }
         n->type = AST_ALWAYS;
@@ -1115,6 +1318,7 @@ static ASTNode *parse_brace_block(AstParser *P) {
         n->always_stmt.always_body = always_body;
         return n;
     }
+    P->depth--;
     ASTNode *blk = (ASTNode *)calloc(1, sizeof(ASTNode));
     if (!blk) { ast_destroy(try_body); return NULL; }
     blk->type = AST_BLOCK;
@@ -1125,7 +1329,7 @@ static ASTNode *parse_brace_block(AstParser *P) {
 static bool is_redir_token_str(const char *s) {
     if (!s || !*s) return false;
     if (s[0] == '<' || s[0] == '>') return true;
-    if ((s[0] == '0' || s[0] == '1' || s[0] == '2' || s[0] == '&') && (s[1] == '>' || s[1] == '<')) return true;
+    if ((isdigit((unsigned char)s[0]) || s[0] == '&') && (s[1] == '>' || s[1] == '<')) return true;
     return false;
 }
 
@@ -1198,6 +1402,12 @@ static ASTNode *parse_command(AstParser *P, const char **stops, int stop_cnt) {
         n->anon_func.body = body;
         n->anon_func.argc = fn_argc;
         n->anon_func.argv = fn_argc ? (char **)malloc((size_t)fn_argc * sizeof(char *)) : NULL;
+        if (fn_argc > 0 && !n->anon_func.argv) {
+            ast_destroy(body);
+            free(n);
+            for (int i = 0; i < fn_argc; i++) free(fn_args[i]);
+            return NULL;
+        }
         for (int i = 0; i < fn_argc; i++) n->anon_func.argv[i] = fn_args[i];
         return n;
     }
@@ -1243,18 +1453,23 @@ static ASTNode *parse_command(AstParser *P, const char **stops, int stop_cnt) {
     /* Simple command / pipeline segment */
     char line_cmd[NTZSH_MAX_INPUT] = {0};
     char *heredoc_body = NULL;
+    bool heredoc_quoted = false;
     while (!p_at_stop(P, stops, stop_cnt)) {
         AstToken *t = p_peek(P);
         if (t->kind == ATOK_SEMI || t->kind == ATOK_AND_IF || t->kind == ATOK_OR_IF || t->kind == ATOK_PIPE) break;
         if (t->kind == ATOK_NEWLINE) {
             if (P->pos + 1 < P->count && P->toks[P->pos + 1].kind == ATOK_HEREDOC) {
                 p_next(P);
-                heredoc_body = _strdup(p_next(P)->text);
+                AstToken *ht = p_next(P);
+                heredoc_body = _strdup(ht->text);
+                heredoc_quoted = ht->quoted;
             }
             break;
         }
         if (t->kind == ATOK_HEREDOC) {
-            heredoc_body = _strdup(p_next(P)->text);
+            AstToken *ht = p_next(P);
+            heredoc_body = _strdup(ht->text);
+            heredoc_quoted = ht->quoted;
             break;
         }
         p_next(P);
@@ -1262,20 +1477,30 @@ static ASTNode *parse_command(AstParser *P, const char **stops, int stop_cnt) {
         strncat(line_cmd, t->text, sizeof(line_cmd) - strlen(line_cmd) - 1);
     }
     ASTNode *rn = ast_create_raw_line(line_cmd);
-    if (rn) rn->raw_line.heredoc_body = heredoc_body;
+    if (rn) {
+        rn->raw_line.heredoc_body = heredoc_body;
+        rn->raw_line.heredoc_quoted = heredoc_quoted;
+    }
     else free(heredoc_body);
     return rn;
 }
 
 static ASTNode *parse_pipeline(AstParser *P, const char **stops, int stop_cnt) {
+    bool negate = false;
+    if (p_is_kw(P, "!")) {
+        p_next(P);
+        negate = true;
+    }
     ASTNode *left = parse_command(P, stops, stop_cnt);
     if (!left) return NULL;
-    while (p_peek(P)->kind == ATOK_PIPE) {
+    int chain = 0;
+    while (p_peek(P)->kind == ATOK_PIPE && P->depth + chain < 128) {
         p_next(P); /* consume '|' */
         while (p_peek(P)->kind == ATOK_NEWLINE) p_next(P);
         ASTNode *right = parse_command(P, stops, stop_cnt);
         if (!right) break;
-        if (left->type == AST_RAW_LINE && right->type == AST_RAW_LINE) {
+        if (left->type == AST_RAW_LINE && right->type == AST_RAW_LINE &&
+            !left->raw_line.heredoc_body && !right->raw_line.heredoc_body) {
             size_t l1 = strlen(left->raw_line.line);
             size_t l2 = strlen(right->raw_line.line);
             char *merged = (char *)malloc(l1 + l2 + 4);
@@ -1296,7 +1521,15 @@ static ASTNode *parse_pipeline(AstParser *P, const char **stops, int stop_cnt) {
             pn->pipeline.left = left;
             pn->pipeline.right = right;
             left = pn;
+            chain++;
         }
+    }
+    if (negate) {
+        ASTNode *nn = (ASTNode *)calloc(1, sizeof(ASTNode));
+        if (!nn) { ast_destroy(left); return NULL; }
+        nn->type = AST_NOT;
+        nn->not_stmt.child = left;
+        return nn;
     }
     return left;
 }
@@ -1304,18 +1537,22 @@ static ASTNode *parse_pipeline(AstParser *P, const char **stops, int stop_cnt) {
 static ASTNode *parse_and_or(AstParser *P, const char **stops, int stop_cnt) {
     ASTNode *left = parse_pipeline(P, stops, stop_cnt);
     if (!left) return NULL;
-    while (p_peek(P)->kind == ATOK_AND_IF || p_peek(P)->kind == ATOK_OR_IF) {
+    int chain = 0;
+    while ((p_peek(P)->kind == ATOK_AND_IF || p_peek(P)->kind == ATOK_OR_IF) && P->depth + chain < 128) {
         int op = (p_next(P)->kind == ATOK_AND_IF) ? 1 : 2;
         while (p_peek(P)->kind == ATOK_NEWLINE) p_next(P);
         ASTNode *right = parse_pipeline(P, stops, stop_cnt);
         if (!right) break;
         left = ast_create_seq(left, right, op);
         if (!left) break;
+        chain++;
     }
     return left;
 }
 
 static ASTNode *parse_list(AstParser *P, const char **stops, int stop_cnt) {
+    if (P->depth >= 128) return NULL;
+    P->depth++;
     ASTNode *head = NULL;
     ASTNode *tail = NULL;
     while (true) {
@@ -1330,6 +1567,7 @@ static ASTNode *parse_list(AstParser *P, const char **stops, int stop_cnt) {
         if (!head) { head = stmt; tail = stmt; }
         else { tail->next = stmt; tail = stmt; }
     }
+    P->depth--;
     return head;
 }
 
@@ -1340,11 +1578,14 @@ static ASTNode *parse_list(AstParser *P, const char **stops, int stop_cnt) {
 int ast_execute_script(Shell *self, const char *script_text) {
     if (!self || !script_text) return 0;
 
-    bool has_blocks = (strstr(script_text, "if ") != NULL || strstr(script_text, "for ") != NULL ||
-                       strstr(script_text, "while ") != NULL || strstr(script_text, "until ") != NULL ||
-                       strstr(script_text, "case ") != NULL || strstr(script_text, "select ") != NULL ||
-                       strstr(script_text, "function ") != NULL || strstr(script_text, "()") != NULL ||
-                       strstr(script_text, "{ ") != NULL || strstr(script_text, "{\n") != NULL ||
+    bool has_blocks = (strstr(script_text, "if ") != NULL || strstr(script_text, "if\t") != NULL ||
+                       strstr(script_text, "for ") != NULL || strstr(script_text, "for\t") != NULL ||
+                       strstr(script_text, "while ") != NULL || strstr(script_text, "while\t") != NULL ||
+                       strstr(script_text, "until ") != NULL || strstr(script_text, "case ") != NULL ||
+                       strstr(script_text, "select ") != NULL || strstr(script_text, "function ") != NULL ||
+                       (strstr(script_text, "()") != NULL && strchr(script_text, '{') != NULL) || strstr(script_text, "{ ") != NULL ||
+                       strstr(script_text, "{\n") != NULL || strstr(script_text, "{\r") != NULL ||
+                       strstr(script_text, "{\t") != NULL ||
                        (strstr(script_text, "((") != NULL && strstr(script_text, "$(( ") == NULL && strstr(script_text, "$((") == NULL));
 
     if (!has_blocks && strstr(script_text, "<<") != NULL) {
@@ -1373,6 +1614,7 @@ int ast_execute_script(Shell *self, const char *script_text) {
                     delim[dlen++] = *hpos++;
                 }
                 delim[dlen] = '\0';
+                bool hd_quoted = (strchr(delim, '\'') != NULL || strchr(delim, '"') != NULL || strchr(delim, '\\') != NULL);
                 if (delim[0] == '"' || delim[0] == '\'') {
                     if (dlen > 1 && delim[dlen - 1] == delim[0]) {
                         delim[dlen - 1] = '\0';
@@ -1381,6 +1623,7 @@ int ast_execute_script(Shell *self, const char *script_text) {
                 }
                 if (delim[0] != '\0') {
                     redir_clear_pending_heredoc();
+                    redir_set_pending_heredoc_quoted(hd_quoted);
                     while (*p) {
                         char hline[NTZSH_MAX_INPUT];
                         size_t hi = 0;
@@ -1402,14 +1645,15 @@ int ast_execute_script(Shell *self, const char *script_text) {
             }
 
             last_ret = self->vptr->execute_line(self, line_buf);
-            if (!self->running || (self->opt_errexit && last_ret != 0)) return last_ret;
+            redir_clear_pending_heredoc();
+            if (!self->running || (self->opt_errexit && !self->suppress_errexit && last_ret != 0)) return last_ret;
         }
         return last_ret;
     }
 
     AstTokenList tlist;
     ast_tokenize(script_text, &tlist);
-    AstParser P = { tlist.items, tlist.count, 0 };
+    AstParser P = { tlist.items, tlist.count, 0, 0 };
     ASTNode *root = parse_list(&P, NULL, 0);
     tok_list_free(&tlist);
 

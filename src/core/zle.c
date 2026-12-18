@@ -116,6 +116,21 @@ static int collect_completions(Shell *self, const char *buffer, int cursor_pos,
         }
     }
 
+    /* Compsys integration: try registered compdef / _main_complete first when completing arguments */
+    if (!is_command && zsh_compsys_complete(self, buffer, cursor_pos, prefix) > 0) {
+        size_t plen = strlen(prefix);
+        for (int i = 0; i < self->compadd_count && count < NTZSH_MAX_CANDIDATES; i++) {
+            const char *w = self->compadd_items[i].word;
+            if (!w || !*w) continue;
+            if (plen == 0 || _strnicmp(w, prefix, plen) == 0) {
+                add_candidate(candidates, &count, w, false,
+                              (w[0] == '-') ? COMP_CAT_OPTION : COMP_CAT_COMMAND,
+                              self->compadd_items[i].desc);
+            }
+        }
+        if (count > 0) return count;
+    }
+
     /* Subcommand & Flag / Option completion when typing arguments after a command */
     if (!is_command) {
         /* Extract command name (first word of buffer) */
@@ -227,7 +242,8 @@ static int collect_completions(Shell *self, const char *buffer, int cursor_pos,
                     snprintf(cur_buf, sizeof(cur_buf), "%d", (w_cnt > 0) ? w_cnt : 1);
                     SetEnvironmentVariableA("CURRENT", cur_buf);
                     SetEnvironmentVariableA("PREFIX", prefix);
-                    self->vptr->execute_line(self, self->compdefs[i].words + 1);
+                    char *fn_argv[1] = { self->compdefs[i].words + 1 };
+                    shell_execute_argv(self, 1, fn_argv);
                     for (int ci = 0; ci < self->compadd_count; ci++) {
                         const char *w = self->compadd_items[ci].word;
                         if (w && _strnicmp(w, prefix, strlen(prefix)) == 0) {
@@ -239,12 +255,14 @@ static int collect_completions(Shell *self, const char *buffer, int cursor_pos,
                 } else {
                     char words_copy[512];
                     strncpy(words_copy, self->compdefs[i].words, sizeof(words_copy) - 1);
-                    char *tok = strtok(words_copy, " ");
+                    words_copy[sizeof(words_copy) - 1] = '\0';
+                    char *w_sp = NULL;
+                    char *tok = strtok_s(words_copy, " ", &w_sp);
                     while (tok) {
                         if (_strnicmp(tok, prefix, strlen(prefix)) == 0) {
                             add_candidate(candidates, &count, tok, false, COMP_CAT_OPTION, "custom");
                         }
-                        tok = strtok(NULL, " ");
+                        tok = strtok_s(NULL, " ", &w_sp);
                     }
                 }
             }
@@ -553,6 +571,7 @@ bool is_executable_file(const char *name) {
 static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len) {
     if (buf_len <= 0) return;
 
+    const bool light = (self && self->prompt_light_bg);
     const char *p = buf;
     const char *end = buf + buf_len;
     bool is_first_word = true;
@@ -564,7 +583,7 @@ static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len)
         }
 
         if (*p == '|' || *p == '&' || *p == ';' || *p == '>' || *p == '<') {
-            printf("\x1b[1;37m");
+            printf("%s", light ? "\x1b[1;38;2;30;41;59m" : "\x1b[1;37m");
             if (*p == '|' && p + 1 < end && *(p + 1) == '|') { putchar(*p++); putchar(*p++); }
             else if (*p == '&' && p + 1 < end && *(p + 1) == '&') { putchar(*p++); putchar(*p++); }
             else if (*p == '>' && p + 1 < end && *(p + 1) == '>') { putchar(*p++); putchar(*p++); }
@@ -575,7 +594,7 @@ static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len)
         }
 
         if (*p == '\'') {
-            printf("\x1b[93m");
+            printf("%s", light ? "\x1b[38;2;165;90;0m" : "\x1b[93m");
             putchar(*p++);
             while (p < end && *p != '\'') {
                 putchar(*p++);
@@ -587,7 +606,7 @@ static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len)
         }
 
         if (*p == '"') {
-            printf("\x1b[93m");
+            printf("%s", light ? "\x1b[38;2;165;90;0m" : "\x1b[93m");
             putchar(*p++);
             while (p < end && *p != '"') {
                 if (*p == '\\' && p + 1 < end) {
@@ -613,21 +632,21 @@ static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len)
 
         if (is_first_word) {
             bool valid = is_builtin(token) || 
-                         (self->alias_mgr && self->alias_mgr->vptr->resolve(self->alias_mgr, token) != NULL) ||
-                         (func_table_get(self, token) != NULL) ||
+                         (self && self->alias_mgr && self->alias_mgr->vptr->resolve(self->alias_mgr, token) != NULL) ||
+                         (self && func_table_get(self, token) != NULL) ||
                          is_executable_file(token);
-            if (valid) printf("\x1b[92m%s\x1b[0m", token);
-            else printf("\x1b[91m%s\x1b[0m", token);
+            if (valid) printf(light ? "\x1b[38;2;25;125;50m%s\x1b[0m" : "\x1b[92m%s\x1b[0m", token);
+            else printf(light ? "\x1b[38;2;185;28;28m%s\x1b[0m" : "\x1b[91m%s\x1b[0m", token);
             is_first_word = false;
         } else if (token[0] == '-' || (token[0] == '/' && isalpha((unsigned char)token[1]) && token[2] == '\0')) {
-            printf("\x1b[96m%s\x1b[0m", token);
+            printf(light ? "\x1b[38;2;0;120;135m%s\x1b[0m" : "\x1b[96m%s\x1b[0m", token);
         } else {
             char wpath[MAX_PATH];
             path_to_win32(token, wpath, sizeof(wpath));
             DWORD attr = GetFileAttributesA(wpath);
             if (attr != INVALID_FILE_ATTRIBUTES) {
                 if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-                    printf("\x1b[1;34;4m%s\x1b[0m", token);
+                    printf(light ? "\x1b[1;4;38;2;24;90;180m%s\x1b[0m" : "\x1b[1;34;4m%s\x1b[0m", token);
                 } else {
                     printf("\x1b[4m%s\x1b[24m", token);
                 }
@@ -635,6 +654,67 @@ static void render_syntax_highlighted(Shell *self, const char *buf, int buf_len)
                 printf("%s", token);
             }
         }
+    }
+}
+
+static void render_region_highlighted(Shell *self, const char *buf, int buf_len) {
+    int rh_len = (self && zsh_array_exists(self, "region_highlight")) ? zsh_array_len(self, "region_highlight") : 0;
+    if (rh_len <= 0) {
+        render_syntax_highlighted(self, buf, buf_len);
+        return;
+    }
+    typedef struct RhSpan { int start, end; char sgr[48]; } RhSpan;
+    RhSpan spans[64];
+    int scnt = 0;
+    for (int i = 1; i <= rh_len && scnt < 64; i++) {
+        const char *entry = zsh_array_get_elem(self, "region_highlight", i);
+        if (!entry) continue;
+        int st = 0, en = 0;
+        char style[64] = {0};
+        if (sscanf(entry, "%d %d %63s", &st, &en, style) == 3 && en > st) {
+            spans[scnt].start = st;
+            spans[scnt].end = en;
+            char *sgr = spans[scnt].sgr;
+            sgr[0] = '\0';
+            if (strstr(style, "bold")) strcat(sgr, "1;");
+            if (strstr(style, "underline")) strcat(sgr, "4;");
+            if (strstr(style, "standout") || strstr(style, "reverse")) strcat(sgr, "7;");
+            const char *fg = strstr(style, "fg=");
+            if (fg) {
+                fg += 3;
+                if (strncmp(fg, "black", 5) == 0) strcat(sgr, "30");
+                else if (strncmp(fg, "red", 3) == 0) strcat(sgr, "31");
+                else if (strncmp(fg, "green", 5) == 0) strcat(sgr, "32");
+                else if (strncmp(fg, "yellow", 6) == 0) strcat(sgr, "33");
+                else if (strncmp(fg, "blue", 4) == 0) strcat(sgr, "34");
+                else if (strncmp(fg, "magenta", 7) == 0) strcat(sgr, "35");
+                else if (strncmp(fg, "cyan", 4) == 0) strcat(sgr, "36");
+                else if (strncmp(fg, "white", 5) == 0) strcat(sgr, "37");
+                else if (isdigit((unsigned char)*fg)) {
+                    char cbuf[20];
+                    snprintf(cbuf, sizeof(cbuf), "38;5;%d", atoi(fg));
+                    strcat(sgr, cbuf);
+                }
+            }
+            size_t sl = strlen(sgr);
+            if (sl > 0 && sgr[sl - 1] == ';') sgr[sl - 1] = '\0';
+            if (sgr[0] != '\0') scnt++;
+        }
+    }
+    if (scnt == 0) {
+        render_syntax_highlighted(self, buf, buf_len);
+        return;
+    }
+    for (int i = 0; i < buf_len; i++) {
+        const char *active_sgr = NULL;
+        for (int s = scnt - 1; s >= 0; s--) {
+            if (i >= spans[s].start && i < spans[s].end) {
+                active_sgr = spans[s].sgr;
+                break;
+            }
+        }
+        if (active_sgr) printf("\x1b[%sm%c\x1b[0m", active_sgr, buf[i]);
+        else putchar(buf[i]);
     }
 }
 
@@ -651,7 +731,12 @@ static void redraw_multiline_input(Shell *self, const char *buf, int buf_len, in
 
     const char *ghost = NULL;
     int ghost_len = 0;
-    if (cursor_pos == buf_len) {
+    char postdisplay_buf[256] = {0};
+    DWORD pd_len = GetEnvironmentVariableA("POSTDISPLAY", postdisplay_buf, sizeof(postdisplay_buf));
+    if (pd_len > 0 && pd_len < sizeof(postdisplay_buf)) {
+        ghost = postdisplay_buf;
+        ghost_len = (int)pd_len;
+    } else if (cursor_pos == buf_len) {
         ghost = find_history_autosuggest(self, buf, buf_len);
         if (ghost) ghost_len = (int)strlen(ghost);
     }
@@ -663,18 +748,31 @@ static void redraw_multiline_input(Shell *self, const char *buf, int buf_len, in
     if (!GetConsoleScreenBufferInfo(hOut, &csbi)) {
         char out_buf[NTZSH_MAX_INPUT * 2 + 1024];
         int pos = 0;
-        pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "\r");
-        pos += shell_format_prompt(self, out_buf + pos, sizeof(out_buf) - pos);
-        pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "%s", buf);
+        #define ZLE_OUT_APPEND(...) do { \
+            if (pos < (int)sizeof(out_buf) - 1) { \
+                int _n = snprintf(out_buf + pos, sizeof(out_buf) - (size_t)pos, __VA_ARGS__); \
+                if (_n > 0) { \
+                    if (_n < (int)sizeof(out_buf) - pos) pos += _n; \
+                    else pos = (int)sizeof(out_buf) - 1; \
+                } \
+            } \
+        } while (0)
+        ZLE_OUT_APPEND("\r");
+        if (pos < (int)sizeof(out_buf) - 1) {
+            pos += shell_format_prompt(self, out_buf + pos, sizeof(out_buf) - (size_t)pos);
+            if (pos >= (int)sizeof(out_buf)) pos = (int)sizeof(out_buf) - 1;
+        }
+        ZLE_OUT_APPEND("%s", buf);
         if (ghost) {
-            pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "\x1b[90m%s\x1b[0m", ghost);
+            ZLE_OUT_APPEND("\x1b[90m%s\x1b[0m", ghost);
         }
-        pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "\x1b[K");
+        ZLE_OUT_APPEND("\x1b[K");
         if (cursor_pos < total_drawn_len) {
-            pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "\x1b[%dD", total_drawn_len - cursor_pos);
+            ZLE_OUT_APPEND("\x1b[%dD", total_drawn_len - cursor_pos);
         }
-        pos += snprintf(out_buf + pos, sizeof(out_buf) - pos, "\x1b[?25h");
-        fwrite(out_buf, 1, pos, stdout);
+        ZLE_OUT_APPEND("\x1b[?25h");
+        #undef ZLE_OUT_APPEND
+        fwrite(out_buf, 1, (size_t)pos, stdout);
         fflush(stdout);
         *prev_buf_len = total_drawn_len;
         *prev_cursor_pos = cursor_pos;
@@ -706,7 +804,7 @@ static void redraw_multiline_input(Shell *self, const char *buf, int buf_len, in
         SetConsoleCursorPosition(hOut, input_start);
     }
 
-    render_syntax_highlighted(self, buf, buf_len);
+    render_region_highlighted(self, buf, buf_len);
     if (ghost) {
         printf("\x1b[90m%s\x1b[0m", ghost);
     }
@@ -761,6 +859,8 @@ static void redraw_multiline_input(Shell *self, const char *buf, int buf_len, in
     char rprompt_vis[256];
     int rprompt_vis_len = snprintf(rprompt_vis, sizeof(rprompt_vis), "%s%s%s%s%s%s%s",
                                    vi_vis, time_vis, venv_vis, kube_vis, aws_vis, branch_vis, time_str);
+    if (rprompt_vis_len < 0) rprompt_vis_len = 0;
+    if (rprompt_vis_len >= (int)sizeof(rprompt_vis)) rprompt_vis_len = (int)sizeof(rprompt_vis) - 1;
 
     if (prompt_vis_len + total_drawn_len < cols - rprompt_vis_len - 2) {
         COORD rprompt_pos = {(SHORT)(cols - rprompt_vis_len - 1), (SHORT)prompt_origin_y};
@@ -772,18 +872,18 @@ static void redraw_multiline_input(Shell *self, const char *buf, int buf_len, in
             printf("\x1b[35m%s\x1b[0m", time_vis);
         }
         if (venv_buf[0]) {
-            printf("\x1b[34m%s\x1b[0m ", venv_buf);
+            printf(self->prompt_light_bg ? "\x1b[38;2;20;90;170m%s\x1b[0m " : "\x1b[34m%s\x1b[0m ", venv_buf);
         }
         if (kube_buf[0]) {
-            printf("\x1b[36m(%s)\x1b[0m ", kube_buf);
+            printf(self->prompt_light_bg ? "\x1b[38;2;0;120;135m(%s)\x1b[0m " : "\x1b[36m(%s)\x1b[0m ", kube_buf);
         }
         if (aws_buf[0]) {
-            printf("\x1b[33m(%s)\x1b[0m ", aws_buf);
+            printf(self->prompt_light_bg ? "\x1b[38;2;165;90;0m(%s)\x1b[0m " : "\x1b[33m(%s)\x1b[0m ", aws_buf);
         }
         if (branch_buf[0]) {
-            printf("\x1b[32m(%s)\x1b[0m ", branch_buf);
+            printf(self->prompt_light_bg ? "\x1b[38;2;25;125;50m(%s)\x1b[0m " : "\x1b[32m(%s)\x1b[0m ", branch_buf);
         }
-        printf("\x1b[90m%s\x1b[0m", time_str);
+        printf(self->prompt_light_bg ? "\x1b[38;2;75;85;99m%s\x1b[0m" : "\x1b[90m%s\x1b[0m", time_str);
     }
 
     DWORD written;
@@ -908,22 +1008,28 @@ static int interactive_menu_select(Shell *self, CompletionCandidate *candidates,
         /* Build the entire menu frame atomically with cursor hidden to eliminate flicker */
         char frame_buf[16384];
         int fpos = 0;
-        fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos, "\x1b[?25l");
+        #define MENU_APPEND(...) do { \
+            if (fpos < (int)sizeof(frame_buf) - 1) { \
+                int _n = snprintf(frame_buf + fpos, sizeof(frame_buf) - (size_t)fpos, __VA_ARGS__); \
+                if (_n > 0) { \
+                    if (_n < (int)sizeof(frame_buf) - fpos) fpos += _n; \
+                    else fpos = (int)sizeof(frame_buf) - 1; \
+                } \
+            } \
+        } while (0)
+        MENU_APPEND("\x1b[?25l");
 
         if (filter_len > 0) {
-            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                             "\x1b[1;33mfilter: %s\x1b[0m  \x1b[1;36m-- %s --\x1b[0m",
-                             filter, get_category_name(candidates[active_idx].category));
+            MENU_APPEND("\x1b[1;33mfilter: %s\x1b[0m  \x1b[1;36m-- %s --\x1b[0m",
+                        filter, get_category_name(candidates[active_idx].category));
         } else {
-            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                             "\x1b[1;36m-- %s --\x1b[0m",
-                             get_category_name(candidates[active_idx].category));
+            MENU_APPEND("\x1b[1;36m-- %s --\x1b[0m",
+                        get_category_name(candidates[active_idx].category));
         }
         if (candidates[active_idx].description[0] != '\0') {
-            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                             "  \x1b[90m(%s)\x1b[0m", candidates[active_idx].description);
+            MENU_APPEND("  \x1b[90m(%s)\x1b[0m", candidates[active_idx].description);
         }
-        fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos, "\x1b[0m\x1b[K\r\n");
+        MENU_APPEND("\x1b[0m\x1b[K\r\n");
 
         int cur_num_rows = (matched_count + num_cols - 1) / num_cols;
         int start_row = (sel / num_cols) - (max_display_rows / 2);
@@ -942,23 +1048,20 @@ static int interactive_menu_select(Shell *self, CompletionCandidate *candidates,
                         snprintf(item_label, sizeof(item_label), "%s%s",
                                  candidates[real_idx].text, candidates[real_idx].is_dir ? "/" : "");
                         if (midx == sel) {
-                            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                                             "\x1b[30;46m %-*s\x1b[0m ", col_width - 2, item_label);
+                            MENU_APPEND("\x1b[30;46m %-*s\x1b[0m ", col_width - 2, item_label);
                         } else if (candidates[real_idx].is_dir) {
-                            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                                             "\x1b[1;34m %-*s\x1b[0m ", col_width - 2, item_label);
+                            MENU_APPEND("\x1b[1;34m %-*s\x1b[0m ", col_width - 2, item_label);
                         } else {
-                            fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                                             " %-*s ", col_width - 2, item_label);
+                            MENU_APPEND(" %-*s ", col_width - 2, item_label);
                         }
                     }
                 }
             }
             if (fpos + 16 < (int)sizeof(frame_buf)) {
-                fpos += snprintf(frame_buf + fpos, sizeof(frame_buf) - fpos,
-                                 (r + 1 < max_display_rows) ? "\x1b[0m\x1b[K\r\n" : "\x1b[0m\x1b[K");
+                MENU_APPEND((r + 1 < max_display_rows) ? "\x1b[0m\x1b[K\r\n" : "\x1b[0m\x1b[K");
             }
         }
+        #undef MENU_APPEND
         SetConsoleCursorPosition(hOut, (COORD){0, (SHORT)menu_origin_y});
         fwrite(frame_buf, 1, (size_t)fpos, stdout);
         fflush(stdout);
@@ -970,10 +1073,12 @@ static int interactive_menu_select(Shell *self, CompletionCandidate *candidates,
             bool uses_fwd = (strchr(buffer + comp_word_start, '/') != NULL);
             snprintf(replacement, sizeof(replacement), "%s%s", candidates[active_idx].text, candidates[active_idx].is_dir ? (uses_fwd ? "/" : "\\") : " ");
             size_t rep_len = strlen(replacement);
-            if (comp_word_start + rep_len < max_len - 1) {
-                strcpy(buffer + comp_word_start, replacement);
-                *buf_len = (int)strlen(buffer);
-                *cursor_pos = *buf_len;
+            size_t tail_len = strlen(buffer + *cursor_pos);
+            if (comp_word_start + rep_len + tail_len < max_len - 1) {
+                memmove(buffer + comp_word_start + rep_len, buffer + *cursor_pos, tail_len + 1);
+                memcpy(buffer + comp_word_start, replacement, rep_len);
+                *buf_len = (int)(comp_word_start + rep_len + tail_len);
+                *cursor_pos = (int)(comp_word_start + rep_len);
             }
             SetConsoleCursorPosition(hOut, (COORD){0, (SHORT)prompt_cursor_y});
             g_force_prompt_redraw = true;
@@ -1412,12 +1517,18 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
     g_force_prompt_redraw = false;
 
     int hist_idx = (int)self->history_mgr->count;
-    char saved_draft[NTZSH_MAX_INPUT] = {0};
-    char history_prefix[NTZSH_MAX_INPUT] = {0};
+    char *saved_draft = (char *)calloc(1, NTZSH_MAX_INPUT);
+    char *history_prefix = (char *)calloc(1, NTZSH_MAX_INPUT);
     bool in_history_nav = false;
 
     int consecutive_tabs = 0;
-    CompletionCandidate candidates[NTZSH_MAX_CANDIDATES];
+    CompletionCandidate *candidates = (CompletionCandidate *)calloc(NTZSH_MAX_CANDIDATES, sizeof(CompletionCandidate));
+    if (!saved_draft || !history_prefix || !candidates) {
+        free(saved_draft);
+        free(history_prefix);
+        free(candidates);
+        return false;
+    }
     int candidate_count = 0;
     int comp_word_start = 0;
 
@@ -1462,9 +1573,15 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                 seq[si] = '\0';
                 if (strcmp(seq, "200~") == 0) {
                     /* Read until \x1b[201~ */
-                    char paste_buf[4096];
+                    char *paste_buf = (char *)malloc(4096);
+                    char *quoted_paste = (char *)malloc(4096 * 2);
+                    if (!paste_buf || !quoted_paste) {
+                        free(paste_buf);
+                        free(quoted_paste);
+                        continue;
+                    }
                     int pi = 0;
-                    while (pi < (int)sizeof(paste_buf) - 1) {
+                    while (pi < 4096 - 1) {
                         int pc = _getch();
                         if (pc == 27) {
                             if (_kbhit() && _getch() == '[') {
@@ -1484,8 +1601,7 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                     }
                     paste_buf[pi] = '\0';
                     /* url-quote-magic escaping */
-                    char quoted_paste[4096 * 2];
-                    url_quote_paste(paste_buf, quoted_paste, sizeof(quoted_paste));
+                    url_quote_paste(paste_buf, quoted_paste, 4096 * 2);
                     int qp_len = (int)strlen(quoted_paste);
                     /* Insert quoted_paste at cursor_pos */
                     if (buf_len + qp_len < (int)max_len - 1) {
@@ -1496,6 +1612,8 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                         cursor_pos += qp_len;
                         redraw_input_line(self, buffer, cursor_pos);
                     }
+                    free(paste_buf);
+                    free(quoted_paste);
                     continue;
                 }
             } else if (next1 == 'u' || next1 == 'U') { /* Alt+U: Upcase word */
@@ -1553,18 +1671,21 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                         if (len0 < MAX_PATH - 1 && len1 < MAX_PATH - 1) {
                             memcpy(w0, buffer + p0, len0); w0[len0] = '\0';
                             memcpy(w1, buffer + p1, len1); w1[len1] = '\0';
-                            char rebuilt[NTZSH_MAX_INPUT];
-                            snprintf(rebuilt, sizeof(rebuilt), "%.*s%s%.*s%s%s",
-                                     p0, buffer,
-                                     w1,
-                                     p1 - end0, buffer + end0,
-                                     w0,
-                                     buffer + end1);
-                            strncpy(buffer, rebuilt, max_len - 1);
-                            buffer[max_len - 1] = '\0';
-                            buf_len = (int)strlen(buffer);
-                            cursor_pos = end1;
-                            redraw_input_line(self, buffer, cursor_pos);
+                            char *rebuilt = (char *)malloc(NTZSH_MAX_INPUT);
+                            if (rebuilt) {
+                                snprintf(rebuilt, NTZSH_MAX_INPUT, "%.*s%s%.*s%s%s",
+                                         p0, buffer,
+                                         w1,
+                                         p1 - end0, buffer + end0,
+                                         w0,
+                                         buffer + end1);
+                                strncpy(buffer, rebuilt, max_len - 1);
+                                buffer[max_len - 1] = '\0';
+                                free(rebuilt);
+                                buf_len = (int)strlen(buffer);
+                                cursor_pos = end1;
+                                redraw_input_line(self, buffer, cursor_pos);
+                            }
                         }
                     }
                 }
@@ -1791,15 +1912,24 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
             buffer[buf_len] = '\0';
             g_prev_buf_len = 0;
             g_prev_cursor_pos = 0;
+            free(saved_draft);
+            free(history_prefix);
+            free(candidates);
             return true;
         } else if (ch == 3) { /* Ctrl+C */
             printf("^C\n");
             buffer[0] = '\0';
             g_prev_buf_len = 0;
             g_prev_cursor_pos = 0;
+            free(saved_draft);
+            free(history_prefix);
+            free(candidates);
             return true;
         } else if (ch == 18) { /* Ctrl+R: Reverse Interactive History Search */
             if (reverse_i_search(self, buffer, max_len)) {
+                free(saved_draft);
+                free(history_prefix);
+                free(candidates);
                 return true;
             }
             buf_len = (int)strlen(buffer);
@@ -1920,6 +2050,9 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                 printf("exit\n");
                 self->running = false;
                 buffer[0] = '\0';
+                free(saved_draft);
+                free(history_prefix);
+                free(candidates);
                 return false;
             } else if (cursor_pos < buf_len) {
                 memmove(buffer + cursor_pos, buffer + cursor_pos + 1, buf_len - cursor_pos);
@@ -1946,10 +2079,13 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
         } else if (ch == 24) { /* Ctrl+X prefix */
             int next_key = _getch();
             if (next_key == 5 || next_key == 'e' || next_key == 'E') { /* Ctrl+E or 'e': edit-command-line */
-                char temp_dir[MAX_PATH];
-                char temp_file[MAX_PATH];
-                GetTempPathA(sizeof(temp_dir), temp_dir);
-                snprintf(temp_file, sizeof(temp_file), "%sntzsh_edit_%lu.sh", temp_dir, GetCurrentProcessId());
+                char temp_dir[MAX_PATH] = {0};
+                char temp_file[MAX_PATH] = {0};
+                DWORD td_len = GetTempPathA(sizeof(temp_dir), temp_dir);
+                if (td_len == 0 || td_len >= sizeof(temp_dir) ||
+                    GetTempFileNameA(temp_dir, "nze", 0, temp_file) == 0) {
+                    continue;
+                }
 
                 FILE *fp = fopen(temp_file, "w");
                 if (fp) {
@@ -1959,6 +2095,7 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                     const char *editor = getenv("EDITOR");
                     if (!editor || !*editor) editor = getenv("VISUAL");
                     if (!editor || !*editor) editor = "notepad.exe";
+                    if (strchr(editor, '"') != NULL) editor = "notepad.exe";
 
                     char edit_cmd[MAX_PATH * 2];
                     snprintf(edit_cmd, sizeof(edit_cmd), "\"%s\" \"%s\"", editor, temp_file);
@@ -1986,6 +2123,8 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                     }
                     DeleteFileA(temp_file);
                     redraw_input_line(self, buffer, cursor_pos);
+                } else {
+                    DeleteFileA(temp_file);
                 }
             }
         } else if (ch == 8) { /* Backspace */
@@ -2011,19 +2150,10 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
                 if (cursor_pos == buf_len) {
                     int prev_cp = grapheme_prev_cluster(buffer, cursor_pos);
                     int del_len = cursor_pos - prev_cp;
-                    int cols = get_terminal_width();
-                    bool was_at_line_break = ((prompt_vis_len + utf8_display_width(buffer, cursor_pos, 0)) % cols == 0);
                     cursor_pos = prev_cp;
                     buf_len -= del_len;
                     buffer[buf_len] = '\0';
-                    if (was_at_line_break || del_len > 1) {
-                        redraw_input_line(self, buffer, cursor_pos);
-                    } else {
-                        printf("\b \b");
-                        fflush(stdout);
-                        g_prev_buf_len = buf_len;
-                        g_prev_cursor_pos = cursor_pos;
-                    }
+                    redraw_input_line(self, buffer, cursor_pos);
                 } else {
                     int prev_cp = grapheme_prev_cluster(buffer, cursor_pos);
                     int del_len = cursor_pos - prev_cp;
@@ -2087,10 +2217,10 @@ bool readline_interactive(Shell *self, char *buffer, size_t max_len) {
             if (ext == 72) { /* UP: History Substring Search */
                 if (!in_history_nav) {
                     in_history_nav = true;
-                    strncpy(history_prefix, buffer, sizeof(history_prefix) - 1);
-                    history_prefix[sizeof(history_prefix) - 1] = '\0';
-                    strncpy(saved_draft, buffer, sizeof(saved_draft) - 1);
-                    saved_draft[sizeof(saved_draft) - 1] = '\0';
+                    strncpy(history_prefix, buffer, NTZSH_MAX_INPUT - 1);
+                    history_prefix[NTZSH_MAX_INPUT - 1] = '\0';
+                    strncpy(saved_draft, buffer, NTZSH_MAX_INPUT - 1);
+                    saved_draft[NTZSH_MAX_INPUT - 1] = '\0';
                 }
                 int pre_len = (int)strlen(history_prefix);
                 if (pre_len > 0) {

@@ -30,6 +30,7 @@ int builtin_colors(struct Shell *self, int argc, char **argv);
 int builtin_zstyle(struct Shell *self, int argc, char **argv);
 int builtin_compadd(struct Shell *self, int argc, char **argv);
 int builtin_compinit(struct Shell *self, int argc, char **argv);
+int builtin_compctl(struct Shell *self, int argc, char **argv);
 int builtin_describe(struct Shell *self, int argc, char **argv);
 int builtin_arguments(struct Shell *self, int argc, char **argv);
 int builtin_files(struct Shell *self, int argc, char **argv);
@@ -48,6 +49,7 @@ int builtin_zpty(struct Shell *self, int argc, char **argv);
 int builtin_zparseopts(struct Shell *self, int argc, char **argv);
 int builtin_strftime(struct Shell *self, int argc, char **argv);
 void zsh_compadd_clear(struct Shell *self);
+int zsh_compsys_complete(struct Shell *self, const char *buffer, int cursor_pos, const char *prefix);
 
 /* Phase 5: ZLE widgets & OMZ hooks */
 int builtin_zle(struct Shell *self, int argc, char **argv);

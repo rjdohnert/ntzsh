@@ -61,6 +61,9 @@ int cmd_cksum(Shell *self, int argc, char **argv);
 int cmd_uname(Shell *self, int argc, char **argv);
 int cmd_id(Shell *self, int argc, char **argv);
 int cmd_whoami(Shell *self, int argc, char **argv);
+int cmd_doas(Shell *self, int argc, char **argv);
+int doas_run_worker(const char *pipe_prefix);
+int doas_ipc_self_test(void);
 int cmd_uptime(Shell *self, int argc, char **argv);
 int cmd_env(Shell *self, int argc, char **argv);
 int cmd_printenv(Shell *self, int argc, char **argv);
@@ -199,6 +202,16 @@ int cmd_gzip(Shell *self, int argc, char **argv);
 int cmd_gunzip(Shell *self, int argc, char **argv);
 int cmd_zcat(Shell *self, int argc, char **argv);
 int cmd_jq(Shell *self, int argc, char **argv);
+int cmd_cp(Shell *self, int argc, char **argv);
+int cmd_mv(Shell *self, int argc, char **argv);
+int cmd_rm(Shell *self, int argc, char **argv);
+int cmd_date(Shell *self, int argc, char **argv);
+int cmd_tty(Shell *self, int argc, char **argv);
+int cmd_logname(Shell *self, int argc, char **argv);
+int cmd_pathchk(Shell *self, int argc, char **argv);
+int cmd_getconf(Shell *self, int argc, char **argv);
+int cmd_expr(Shell *self, int argc, char **argv);
+int cmd_dd(Shell *self, int argc, char **argv);
 
 /* POSIX & Zsh Test Primitives */
 int cmd_test(Shell *self, int argc, char **argv);

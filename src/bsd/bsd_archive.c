@@ -12,6 +12,8 @@
 #include <ctype.h>
 #include <windows.h>
 #include <time.h>
+#include <io.h>
+#include <fcntl.h>
 
 /* ========================================================================= */
 /*                          1. TAR (USTAR FORMAT)                            */
@@ -58,36 +60,49 @@ static void create_tar_header(TarHeader *h, const char *rel_name, unsigned long 
     /* Convert backslashes to forward slashes for POSIX tar compatibility */
     char unix_name[MAX_PATH];
     strncpy(unix_name, rel_name, sizeof(unix_name) - 1);
+    unix_name[sizeof(unix_name) - 1] = '\0';
+    unix_name[sizeof(unix_name) - 1] = '\0';
     for (char *c = unix_name; *c; c++) if (*c == '\\') *c = '/';
 
-    if (is_dir && unix_name[strlen(unix_name) - 1] != '/') {
+    if (is_dir && unix_name[0] != '\0' && unix_name[strlen(unix_name) - 1] != '/') {
         strncat(unix_name, "/", sizeof(unix_name) - strlen(unix_name) - 1);
     }
 
     if (strlen(unix_name) <= 99) {
         strncpy(h->name, unix_name, 99);
     } else {
-        /* Split between prefix and name */
-        const char *slash = strchr(unix_name + (strlen(unix_name) - 99), '/');
-        if (slash) {
-            size_t pfx_len = slash - unix_name;
-            strncpy(h->prefix, unix_name, (pfx_len < 155) ? pfx_len : 154);
-            strncpy(h->name, slash + 1, 99);
+        /* Split between prefix (<=154) and name (<=99) at a '/' boundary */
+        size_t ulen = strlen(unix_name);
+        const char *split = NULL;
+        for (const char *p = unix_name; *p; p++) {
+            if (*p == '/' && (size_t)(p - unix_name) <= 154 && (ulen - (size_t)(p - unix_name) - 1) <= 99) {
+                split = p;
+            }
+        }
+        if (split) {
+            size_t pfx_len = (size_t)(split - unix_name);
+            memcpy(h->prefix, unix_name, pfx_len);
+            h->prefix[pfx_len] = '\0';
+            strncpy(h->name, split + 1, 99);
         } else {
-            strncpy(h->name, unix_name + (strlen(unix_name) - 99), 99);
+            strncpy(h->name, unix_name + (ulen - 99), 99);
         }
     }
 
     snprintf(h->mode, sizeof(h->mode), "%07o", is_dir ? 0755 : 0644);
     snprintf(h->uid, sizeof(h->uid), "%07o", 1000);
     snprintf(h->gid, sizeof(h->gid), "%07o", 1000);
-    snprintf(h->size, sizeof(h->size), "%011llo", is_dir ? 0ULL : size);
+    unsigned long long tar_sz = is_dir ? 0ULL : size;
+    if (tar_sz >= (1ULL << 33)) tar_sz = (1ULL << 33) - 1;
+    snprintf(h->size, sizeof(h->size), "%011llo", tar_sz);
 
     /* Convert FILETIME to unix timestamp */
     ULARGE_INTEGER ull;
     ull.LowPart = ft.dwLowDateTime;
     ull.HighPart = ft.dwHighDateTime;
-    time_t ut = (time_t)((ull.QuadPart - 116444736000000000ULL) / 10000000ULL);
+    time_t ut = (ull.QuadPart >= 116444736000000000ULL)
+        ? (time_t)((ull.QuadPart - 116444736000000000ULL) / 10000000ULL)
+        : 0;
     snprintf(h->mtime, sizeof(h->mtime), "%011llo", (unsigned long long)ut);
 
     h->typeflag = is_dir ? '5' : '0';
@@ -107,8 +122,11 @@ static bool tar_add_file(FILE *out, const char *full_path, const char *rel_name,
     if (h == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
-    FILETIME ft;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (unsigned long long)sz.QuadPart >= (1ULL << 33)) {
+        CloseHandle(h);
+        return false;
+    }
+    FILETIME ft = {0, 0};
     GetFileTime(h, NULL, NULL, &ft);
     CloseHandle(h);
 
@@ -144,10 +162,12 @@ static bool tar_add_file(FILE *out, const char *full_path, const char *rel_name,
     return ok;
 }
 
-static bool tar_add_dir(FILE *out, const char *dir_path, const char *rel_prefix, bool verbose) {
+static bool tar_add_dir(FILE *out, const char *dir_path, const char *rel_prefix, bool verbose, int depth) {
+    if (depth > 64) return false;
     bool ok = true;
     char search[MAX_PATH];
-    snprintf(search, sizeof(search), "%s\\*", dir_path);
+    int sn = snprintf(search, sizeof(search), "%s\\*", dir_path);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return false;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -156,16 +176,22 @@ static bool tar_add_dir(FILE *out, const char *dir_path, const char *rel_prefix,
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
 
         char sub_full[MAX_PATH], sub_rel[MAX_PATH];
-        snprintf(sub_full, sizeof(sub_full), "%s\\%s", dir_path, fd.cFileName);
-        if (rel_prefix && rel_prefix[0]) snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_prefix, fd.cFileName);
-        else snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
+        int fn = snprintf(sub_full, sizeof(sub_full), "%s\\%s", dir_path, fd.cFileName);
+        int rn;
+        if (rel_prefix && rel_prefix[0]) rn = snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_prefix, fd.cFileName);
+        else rn = snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
+        if (fn <= 0 || fn >= (int)sizeof(sub_full) || rn <= 0 || rn >= (int)sizeof(sub_rel)) {
+            ok = false;
+            continue;
+        }
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             TarHeader hdr;
             create_tar_header(&hdr, sub_rel, 0, true, fd.ftLastWriteTime);
             if (fwrite(&hdr, 1, sizeof(hdr), out) != sizeof(hdr)) ok = false;
             if (verbose) printf("a %s/\n", sub_rel);
-            if (!tar_add_dir(out, sub_full, sub_rel, verbose)) ok = false;
+            if (!tar_add_dir(out, sub_full, sub_rel, verbose, depth + 1)) ok = false;
         } else {
             if (!tar_add_file(out, sub_full, sub_rel, verbose)) ok = false;
         }
@@ -246,7 +272,8 @@ static bool is_safe_relative_path(const char *path) {
 
 static bool path_has_reparse_component(const char *path) {
     char full[MAX_PATH];
-    if (GetFullPathNameA(path, sizeof(full), full, NULL) == 0) return true;
+    DWORD flen = GetFullPathNameA(path, sizeof(full), full, NULL);
+    if (flen == 0 || flen >= sizeof(full)) return true;
     char *p = full;
     if (isalpha((unsigned char)p[0]) && p[1] == ':') p += 2;
     while (*p == '\\' || *p == '/') p++;
@@ -269,8 +296,9 @@ static bool build_extraction_path(const char *base, const char *member,
     if (snprintf(combined, sizeof(combined), "%s\\%s", base ? base : ".", member) >= (int)sizeof(combined))
         return false;
     char full_base[MAX_PATH];
-    if (GetFullPathNameA(base ? base : ".", sizeof(full_base), full_base, NULL) == 0 ||
-        GetFullPathNameA(combined, out_size, out, NULL) == 0) {
+    DWORD blen = GetFullPathNameA(base ? base : ".", sizeof(full_base), full_base, NULL);
+    DWORD olen = GetFullPathNameA(combined, (DWORD)out_size, out, NULL);
+    if (blen == 0 || blen >= sizeof(full_base) || olen == 0 || olen >= out_size) {
         return false;
     }
     size_t base_len = strlen(full_base);
@@ -304,7 +332,8 @@ static bool tar_member_name(const TarHeader *hdr, char *out, size_t out_size) {
 
 static bool create_dir_recursive(const char *path) {
     char dir[MAX_PATH];
-    if (GetFullPathNameA(path, sizeof(dir), dir, NULL) == 0) return false;
+    DWORD dlen = GetFullPathNameA(path, sizeof(dir), dir, NULL);
+    if (dlen == 0 || dlen >= sizeof(dir)) return false;
     if (path_has_reparse_component(dir)) return false;
     for (char *p = dir; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -326,7 +355,8 @@ static bool create_dir_recursive(const char *path) {
 
 static bool ensure_dir_exists_for(const char *filepath) {
     char dir[MAX_PATH];
-    if (GetFullPathNameA(filepath, sizeof(dir), dir, NULL) == 0) return false;
+    DWORD dlen = GetFullPathNameA(filepath, sizeof(dir), dir, NULL);
+    if (dlen == 0 || dlen >= sizeof(dir)) return false;
     char *s1 = strrchr(dir, '/');
     char *s2 = strrchr(dir, '\\');
     char *slash = (s1 > s2) ? s1 : s2;
@@ -396,8 +426,12 @@ int cmd_tar(Shell *self, int argc, char **argv) {
         return 1;
     }
 
-    char full_archive_path[MAX_PATH];
-    GetFullPathNameA(archive_file, sizeof(full_archive_path), full_archive_path, NULL);
+    char full_archive_path[MAX_PATH] = {0};
+    DWORD flen = GetFullPathNameA(archive_file, sizeof(full_archive_path), full_archive_path, NULL);
+    if (flen == 0 || flen >= sizeof(full_archive_path)) {
+        fprintf(stderr, "tar: invalid or overlong archive path\n");
+        return 1;
+    }
     archive_file = full_archive_path;
 
     /* Detect .gz / .tgz extension */
@@ -410,7 +444,10 @@ int cmd_tar(Shell *self, int argc, char **argv) {
     char saved_pwd[MAX_PATH];
     GetCurrentDirectoryA(sizeof(saved_pwd), saved_pwd);
     if (change_dir) {
-        SetCurrentDirectoryA(change_dir);
+        if (!SetCurrentDirectoryA(change_dir)) {
+            fprintf(stderr, "tar: cannot change directory to %s\n", change_dir);
+            return 1;
+        }
     }
 
     bool operation_failed = false;
@@ -435,6 +472,7 @@ int cmd_tar(Shell *self, int argc, char **argv) {
             DWORD attr = GetFileAttributesA(files_to_add[i]);
             if (attr == INVALID_FILE_ATTRIBUTES) {
                 fprintf(stderr, "tar: %s: Cannot stat: No such file or directory\n", files_to_add[i]);
+                operation_failed = true;
                 continue;
             }
             if (attr & FILE_ATTRIBUTE_DIRECTORY) {
@@ -442,7 +480,7 @@ int cmd_tar(Shell *self, int argc, char **argv) {
                 create_tar_header(&hdr, files_to_add[i], 0, true, (FILETIME){0, 0});
                 if (fwrite(&hdr, 1, sizeof(hdr), tf) != sizeof(hdr)) operation_failed = true;
                 if (verbose) printf("a %s/\n", files_to_add[i]);
-                if (!tar_add_dir(tf, files_to_add[i], files_to_add[i], verbose)) operation_failed = true;
+                if (!tar_add_dir(tf, files_to_add[i], files_to_add[i], verbose, 0)) operation_failed = true;
             } else {
                 if (!tar_add_file(tf, files_to_add[i], files_to_add[i], verbose)) operation_failed = true;
             }
@@ -461,11 +499,22 @@ int cmd_tar(Shell *self, int argc, char **argv) {
                 if (change_dir) SetCurrentDirectoryA(saved_pwd);
                 return 1;
             }
-            fseek(rt, 0, SEEK_END);
-            long raw_sz = ftell(rt);
-            fseek(rt, 0, SEEK_SET);
+            if (_fseeki64(rt, 0, SEEK_END) != 0) {
+                fclose(rt);
+                DeleteFileA(temp_tar_path);
+                if (change_dir) SetCurrentDirectoryA(saved_pwd);
+                return 1;
+            }
+            long long raw_sz = _ftelli64(rt);
+            if (raw_sz < 0 || (unsigned long long)raw_sz > 512ULL * 1024ULL * 1024ULL || _fseeki64(rt, 0, SEEK_SET) != 0) {
+                fprintf(stderr, "tar: cannot determine temp tar size\n");
+                fclose(rt);
+                DeleteFileA(temp_tar_path);
+                if (change_dir) SetCurrentDirectoryA(saved_pwd);
+                return 1;
+            }
 
-            unsigned char *raw_buf = (unsigned char *)malloc(raw_sz);
+            unsigned char *raw_buf = (unsigned char *)malloc(raw_sz > 0 ? (size_t)raw_sz : 1);
             if (!raw_buf) {
                 fprintf(stderr, "tar: out of memory for gzip compression\n");
                 fclose(rt);
@@ -515,18 +564,33 @@ int cmd_tar(Shell *self, int argc, char **argv) {
 
         char temp_tar_path[MAX_PATH] = {0};
         if (gzip_mode) {
-            fseek(tf, 0, SEEK_END);
+            if (fseek(tf, 0, SEEK_END) != 0) {
+                fclose(tf);
+                if (change_dir) SetCurrentDirectoryA(saved_pwd);
+                return 1;
+            }
             long gz_file_sz = ftell(tf);
-            fseek(tf, 0, SEEK_SET);
+            if (gz_file_sz <= 0 || fseek(tf, 0, SEEK_SET) != 0) {
+                fprintf(stderr, "tar: invalid compressed tar size\n");
+                fclose(tf);
+                if (change_dir) SetCurrentDirectoryA(saved_pwd);
+                return 1;
+            }
 
-            unsigned char *gz_in = (unsigned char *)malloc(gz_file_sz);
+            unsigned char *gz_in = (unsigned char *)malloc((size_t)gz_file_sz);
             if (!gz_in) {
                 fprintf(stderr, "tar: out of memory reading compressed tar\n");
                 fclose(tf);
                 if (change_dir) SetCurrentDirectoryA(saved_pwd);
                 return 1;
             }
-            fread(gz_in, 1, gz_file_sz, tf);
+            if (fread(gz_in, 1, (size_t)gz_file_sz, tf) != (size_t)gz_file_sz) {
+                fprintf(stderr, "tar: short read on compressed tar %s\n", archive_file);
+                free(gz_in);
+                fclose(tf);
+                if (change_dir) SetCurrentDirectoryA(saved_pwd);
+                return 1;
+            }
             fclose(tf);
 
             unsigned char *decomp_tar = NULL;
@@ -567,36 +631,46 @@ int cmd_tar(Shell *self, int argc, char **argv) {
             if (hdr.name[0] == '\0') break;
 
             char full_name[MAX_PATH] = {0};
-            unsigned long long member_size = strtoull(hdr.size, NULL, 8);
-            size_t member_pad = (512 - (member_size % 512)) % 512;
+            char sz_buf[13];
+            memcpy(sz_buf, hdr.size, 12);
+            sz_buf[12] = '\0';
+            unsigned long long member_size = strtoull(sz_buf, NULL, 8);
+            unsigned long long member_pad = (512ULL - (member_size % 512ULL)) % 512ULL;
             if (!tar_member_name(&hdr, full_name, sizeof(full_name))) {
                 fprintf(stderr, "tar: invalid or overlong member name\n");
                 operation_failed = true;
-                if (member_size > LONG_MAX || fseek(tf, (long)(member_size + member_pad), SEEK_CUR) != 0)
-                    operation_failed = true;
+                if (member_size > (unsigned long long)_I64_MAX - member_pad ||
+                    _fseeki64(tf, (__int64)(member_size + member_pad), SEEK_CUR) != 0)
+                    break;
                 continue;
             }
 
             unsigned long long sz = member_size;
-            size_t pad = (512 - (sz % 512)) % 512;
-            size_t blocks_to_skip = (size_t)sz + pad;
+            unsigned long long pad = member_pad;
+            unsigned long long blocks_to_skip = (sz <= (unsigned long long)_I64_MAX - pad) ? (sz + pad) : 0;
 
             const char *dest_name = strip_components(full_name, strip_comp);
             if (!dest_name || !*dest_name) {
-                if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) {
+                    operation_failed = true;
+                    break;
+                }
                 continue;
             }
 
             if (list) {
                 if (verbose) printf("%s %8llu %s\n", hdr.mode, sz, full_name);
                 else printf("%s\n", full_name);
-                if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) {
+                    operation_failed = true;
+                    break;
+                }
             } else if (extract) {
                 char out_path[MAX_PATH];
                 if (!build_extraction_path(".", dest_name, out_path, sizeof(out_path))) {
                     fprintf(stderr, "tar: skipping unsafe path traversal '%s'\n", dest_name);
                     operation_failed = true;
-                    if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                    if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) break;
                     continue;
                 }
                 if (verbose) printf("x %s\n", dest_name);
@@ -606,16 +680,22 @@ int cmd_tar(Shell *self, int argc, char **argv) {
                         fprintf(stderr, "tar: cannot create directory %s\n", dest_name);
                         operation_failed = true;
                     }
-                    if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                    if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) {
+                        operation_failed = true;
+                        break;
+                    }
                 } else {
                     if (!ensure_dir_exists_for(out_path) || path_has_reparse_component(out_path)) {
                         fprintf(stderr, "tar: unsafe destination %s\n", dest_name);
                         operation_failed = true;
-                        if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                        if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) break;
                         continue;
                     }
                     if (keep_old && GetFileAttributesA(out_path) != INVALID_FILE_ATTRIBUTES) {
-                        if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                        if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) {
+                            operation_failed = true;
+                            break;
+                        }
                         continue;
                     }
                     FILE *out = fopen(out_path, "wb");
@@ -639,18 +719,18 @@ int cmd_tar(Shell *self, int argc, char **argv) {
                         }
                         if (rem > 0) {
                             operation_failed = true;
-                            if (fseek(tf, (long)rem, SEEK_CUR) != 0) file_ok = false;
+                            if (rem > (unsigned long long)_I64_MAX || _fseeki64(tf, (__int64)rem, SEEK_CUR) != 0) file_ok = false;
                         }
                         if (fclose(out) != 0) file_ok = false;
                         if (!file_ok) {
                             fprintf(stderr, "tar: error extracting %s\n", dest_name);
                             operation_failed = true;
                         }
-                        if (pad > 0 && fseek(tf, (long)pad, SEEK_CUR) != 0) operation_failed = true;
+                        if (pad > 0 && _fseeki64(tf, (__int64)pad, SEEK_CUR) != 0) { operation_failed = true; break; }
                     } else {
                         fprintf(stderr, "tar: cannot create %s\n", dest_name);
                         operation_failed = true;
-                        if (fseek(tf, (long)blocks_to_skip, SEEK_CUR) != 0) operation_failed = true;
+                        if (sz > (unsigned long long)_I64_MAX - pad || _fseeki64(tf, (__int64)blocks_to_skip, SEEK_CUR) != 0) break;
                     }
                 }
             }
@@ -760,8 +840,11 @@ static bool zip_add_file_entry(FILE *zf, const char *full_path, const char *rel_
     if (h == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
-    FILETIME ft;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (unsigned long long)sz.QuadPart > UINT32_MAX) {
+        CloseHandle(h);
+        return false;
+    }
+    FILETIME ft = {0, 0};
     GetFileTime(h, NULL, NULL, &ft);
     CloseHandle(h);
 
@@ -812,6 +895,7 @@ static bool zip_add_file_entry(FILE *zf, const char *full_path, const char *rel_
 
     char unix_name[MAX_PATH];
     strncpy(unix_name, rel_name, sizeof(unix_name) - 1);
+    unix_name[sizeof(unix_name) - 1] = '\0';
     for (char *c = unix_name; *c; c++) if (*c == '\\') *c = '/';
 
     long loc_hdr_pos = ftell(zf);
@@ -850,6 +934,7 @@ static bool zip_add_file_entry(FILE *zf, const char *full_path, const char *rel_
     }
     ZipEntryRecord *r = &(*records)[(*rec_count)++];
     strncpy(r->name, unix_name, sizeof(r->name) - 1);
+    r->name[sizeof(r->name) - 1] = '\0';
     r->crc = crc;
     r->size = (uint32_t)raw_sz;
     r->comp_size = (uint32_t)comp_sz;
@@ -871,10 +956,12 @@ static bool zip_add_file_entry(FILE *zf, const char *full_path, const char *rel_
 }
 
 static bool zip_add_dir_recursive(FILE *zf, const char *dir_path, const char *rel_prefix,
-                                 ZipEntryRecord **records, int *rec_count, int *rec_cap, bool quiet, bool junk_paths) {
+                                 ZipEntryRecord **records, int *rec_count, int *rec_cap, bool quiet, bool junk_paths, int depth) {
+    if (depth > 64) return false;
     bool ok = true;
     char search[MAX_PATH];
-    snprintf(search, sizeof(search), "%s\\*", dir_path);
+    int sn = snprintf(search, sizeof(search), "%s\\*", dir_path);
+    if (sn <= 0 || sn >= (int)sizeof(search)) return false;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(search, &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -882,13 +969,19 @@ static bool zip_add_dir_recursive(FILE *zf, const char *dir_path, const char *re
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
         char sub_full[MAX_PATH], sub_rel[MAX_PATH];
-        snprintf(sub_full, sizeof(sub_full), "%s\\%s", dir_path, fd.cFileName);
-        if (junk_paths) snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
-        else if (rel_prefix && rel_prefix[0]) snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_prefix, fd.cFileName);
-        else snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
+        int fn = snprintf(sub_full, sizeof(sub_full), "%s\\%s", dir_path, fd.cFileName);
+        int rn;
+        if (junk_paths) rn = snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
+        else if (rel_prefix && rel_prefix[0]) rn = snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_prefix, fd.cFileName);
+        else rn = snprintf(sub_rel, sizeof(sub_rel), "%s", fd.cFileName);
+        if (fn <= 0 || fn >= (int)sizeof(sub_full) || rn <= 0 || rn >= (int)sizeof(sub_rel)) {
+            ok = false;
+            continue;
+        }
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!zip_add_dir_recursive(zf, sub_full, sub_rel, records, rec_count, rec_cap, quiet, junk_paths))
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (!zip_add_dir_recursive(zf, sub_full, sub_rel, records, rec_count, rec_cap, quiet, junk_paths, depth + 1))
                 ok = false;
         } else {
             if (!zip_add_file_entry(zf, sub_full, sub_rel, records, rec_count, rec_cap, quiet))
@@ -932,6 +1025,7 @@ int cmd_zip(Shell *self, int argc, char **argv) {
 
     char target_zip[MAX_PATH];
     strncpy(target_zip, zip_name, sizeof(target_zip) - 1);
+    target_zip[sizeof(target_zip) - 1] = '\0';
     if (!strstr(target_zip, ".zip")) {
         strncat(target_zip, ".zip", sizeof(target_zip) - strlen(target_zip) - 1);
     }
@@ -960,7 +1054,7 @@ int cmd_zip(Shell *self, int argc, char **argv) {
         if (attr & FILE_ATTRIBUTE_DIRECTORY) {
             if (recursive) {
                 if (!zip_add_dir_recursive(zf, files[i], junk_paths ? "" : files[i],
-                                           &records, &rec_count, &rec_cap, quiet, junk_paths))
+                                           &records, &rec_count, &rec_cap, quiet, junk_paths, 0))
                     operation_failed = true;
             }
         } else {
@@ -1030,6 +1124,7 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
         if (strcmp(arg, "-l") == 0) list = true;
         else if (strcmp(arg, "-q") == 0) quiet = true;
         else if (strcmp(arg, "-o") == 0) overwrite = true;
+        else if (strcmp(arg, "-n") == 0) overwrite = false;
         else if (strcmp(arg, "-p") == 0) pipe_out = true;
         else if (strcmp(arg, "-d") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (arg[0] != '-') {
@@ -1044,6 +1139,7 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
 
     char target_zip[MAX_PATH];
     strncpy(target_zip, zip_name, sizeof(target_zip) - 1);
+    target_zip[sizeof(target_zip) - 1] = '\0';
     if (!strstr(target_zip, ".zip") && GetFileAttributesA(target_zip) == INVALID_FILE_ATTRIBUTES) {
         strncat(target_zip, ".zip", sizeof(target_zip) - strlen(target_zip) - 1);
     }
@@ -1077,16 +1173,16 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
         size_t to_rd = (lhdr.filename_length < sizeof(fn) - 1) ? lhdr.filename_length : sizeof(fn) - 1;
         if (fread(fn, 1, to_rd, zf) != to_rd ||
             (lhdr.filename_length > to_rd &&
-             fseek(zf, lhdr.filename_length - to_rd, SEEK_CUR) != 0) ||
+             _fseeki64(zf, (__int64)(lhdr.filename_length - to_rd), SEEK_CUR) != 0) ||
             (lhdr.extra_field_length > 0 &&
-             fseek(zf, lhdr.extra_field_length, SEEK_CUR) != 0)) {
+             _fseeki64(zf, (__int64)lhdr.extra_field_length, SEEK_CUR) != 0)) {
             operation_failed = true;
             break;
         }
         if (lhdr.filename_length >= sizeof(fn)) {
             fprintf(stderr, "unzip: invalid or overlong member name\n");
             operation_failed = true;
-            if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+            if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
             continue;
         }
 
@@ -1097,9 +1193,12 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
             int hour = (lhdr.last_mod_time >> 11) & 0x1f;
             int min = (lhdr.last_mod_time >> 5) & 0x3f;
             printf("%9u  %04d-%02d-%02d %02d:%02d   %s\n", lhdr.uncompressed_size, year, mon, day, hour, min, fn);
-            fseek(zf, lhdr.compressed_size, SEEK_CUR);
             total_sz += lhdr.uncompressed_size;
             total_files++;
+            if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) {
+                operation_failed = true;
+                break;
+            }
             continue;
         }
 
@@ -1107,37 +1206,37 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
         if (!pipe_out && !build_extraction_path(out_dir, fn, out_path, sizeof(out_path))) {
             fprintf(stderr, "unzip: skipping unsafe path traversal '%s'\n", fn);
             operation_failed = true;
-            if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+            if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
             continue;
         }
         if (pipe_out && !is_safe_relative_path(fn)) {
             operation_failed = true;
-            if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+            if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
             continue;
         }
 
         bool is_dir = (fn[strlen(fn) - 1] == '/');
         if (is_dir) {
             if (pipe_out) {
-                if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
+                if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
                 continue;
             }
             if (!create_dir_recursive(out_path)) {
                 fprintf(stderr, "unzip: cannot create directory %s\n", fn);
                 operation_failed = true;
             }
-            if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
+            if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
         } else {
             if (!pipe_out &&
                 (!ensure_dir_exists_for(out_path) || path_has_reparse_component(out_path))) {
                 fprintf(stderr, "unzip: unsafe destination %s\n", fn);
                 operation_failed = true;
-                if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+                if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
                 continue;
             }
             if (!pipe_out && !overwrite && GetFileAttributesA(out_path) != INVALID_FILE_ATTRIBUTES) {
                 /* Skip existing */
-                if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
+                if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) operation_failed = true;
                 continue;
             }
 
@@ -1147,8 +1246,15 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
             }
 
             if (lhdr.compression_method == 8) {
-                /* Deflate decompressed */
-                unsigned char *comp_in = (unsigned char *)malloc(lhdr.compressed_size);
+                /* Deflate decompressed (cap single-entry memory to 512 MiB to prevent zip-bomb OOM) */
+                const uint32_t MAX_ZIP_ENTRY = 512u * 1024u * 1024u;
+                if (lhdr.compressed_size > MAX_ZIP_ENTRY || lhdr.uncompressed_size > MAX_ZIP_ENTRY) {
+                    fprintf(stderr, "unzip: entry %s exceeds size limit\n", fn);
+                    operation_failed = true;
+                    if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
+                    continue;
+                }
+                unsigned char *comp_in = (unsigned char *)malloc(lhdr.compressed_size ? lhdr.compressed_size : 1);
                 if (comp_in) {
                     if (fread(comp_in, 1, lhdr.compressed_size, zf) != lhdr.compressed_size) {
                         operation_failed = true;
@@ -1158,12 +1264,18 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
                     size_t out_sz = lhdr.uncompressed_size;
                     unsigned char *decomp_out = (unsigned char *)malloc(out_sz ? out_sz : 1);
                     if (decomp_out) {
-                        if (deflate_decompress(comp_in, lhdr.compressed_size, decomp_out, &out_sz) == 0) {
+                        if (deflate_decompress(comp_in, lhdr.compressed_size, decomp_out, &out_sz) == 0 &&
+                            ((lhdr.flags & 0x08) != 0 || crc32_calc(decomp_out, out_sz, 0) == lhdr.crc32)) {
                             FILE *out = pipe_out ? stdout : fopen(out_path, "wb");
                             if (out) {
+                                int old_mode = -1;
+                                if (pipe_out) { fflush(stdout); old_mode = _setmode(_fileno(stdout), _O_BINARY); }
                                 bool write_ok = fwrite(decomp_out, 1, out_sz, out) == out_sz;
                                 if (!pipe_out && fclose(out) != 0) write_ok = false;
-                                if (pipe_out && fflush(stdout) != 0) write_ok = false;
+                                if (pipe_out) {
+                                    if (fflush(stdout) != 0) write_ok = false;
+                                    if (old_mode != -1) _setmode(_fileno(stdout), old_mode);
+                                }
                                 if (!write_ok) {
                                     fprintf(stderr, "unzip: error writing %s\n", fn);
                                     operation_failed = true;
@@ -1174,7 +1286,7 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
                                 operation_failed = true;
                             }
                         } else {
-                            fprintf(stderr, "unzip: error decompressing %s (method 8)\n", fn);
+                            fprintf(stderr, "unzip: error decompressing or CRC mismatch %s (method 8)\n", fn);
                             operation_failed = true;
                         }
                         free(decomp_out);
@@ -1184,14 +1296,17 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
                     free(comp_in);
                 } else {
                     operation_failed = true;
-                    if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+                    if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
                 }
             } else if (lhdr.compression_method == 0) {
                 /* Stored (method 0) */
                 FILE *out = pipe_out ? stdout : fopen(out_path, "wb");
                 if (out) {
+                    int old_mode = -1;
+                    if (pipe_out) { fflush(stdout); old_mode = _setmode(_fileno(stdout), _O_BINARY); }
                     unsigned char cbuf[8192];
                     uint32_t rem = lhdr.compressed_size;
+                    uint32_t crc = 0;
                     bool file_ok = true;
                     while (rem > 0) {
                         size_t chunk = (rem < sizeof(cbuf)) ? rem : sizeof(cbuf);
@@ -1201,17 +1316,25 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
                             file_ok = false;
                             break;
                         }
+                        crc = crc32_calc(cbuf, r, crc);
                         rem -= (uint32_t)r;
                         if (fwrite(cbuf, 1, r, out) != r) {
                             file_ok = false;
                             break;
                         }
                     }
+                    if (file_ok && (lhdr.flags & 0x08) == 0 && crc != lhdr.crc32) {
+                        fprintf(stderr, "unzip: CRC mismatch for %s\n", fn);
+                        file_ok = false;
+                    }
                     if (rem > 0) {
-                        if (fseek(zf, rem, SEEK_CUR) != 0) file_ok = false;
+                        if (_fseeki64(zf, (__int64)rem, SEEK_CUR) != 0) file_ok = false;
                     }
                     if (!pipe_out && fclose(out) != 0) file_ok = false;
-                    if (pipe_out && fflush(stdout) != 0) file_ok = false;
+                    if (pipe_out) {
+                        if (fflush(stdout) != 0) file_ok = false;
+                        if (old_mode != -1) _setmode(_fileno(stdout), old_mode);
+                    }
                     if (!file_ok) {
                         fprintf(stderr, "unzip: error extracting %s\n", fn);
                         operation_failed = true;
@@ -1219,12 +1342,12 @@ int cmd_unzip(Shell *self, int argc, char **argv) {
                 } else {
                     fprintf(stderr, "unzip: cannot create %s\n", fn);
                     operation_failed = true;
-                    if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+                    if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
                 }
             } else {
                 fprintf(stderr, "unzip: unsupported compression method for %s\n", fn);
                 operation_failed = true;
-                if (fseek(zf, lhdr.compressed_size, SEEK_CUR) != 0) break;
+                if (_fseeki64(zf, (__int64)lhdr.compressed_size, SEEK_CUR) != 0) break;
             }
         }
     }
