@@ -123,12 +123,9 @@ def run_phase_b_conpty(exe, env, zshrc_path):
     pty = None
     try:
         pty = ConPtySession(exe, cols=90, rows=28)
-        # 1. Wait for default prompt, then source .zshrc -> oh-my-zsh.sh
-        pty.wait_for("%", timeout=6.0)
-        pty.clear_output()
-        zshrc_posix = zshrc_path.replace("\\", "/")
-        pty.send(f"source \"{zshrc_posix}\"\r")
-        pty.wait_for("ok > ", timeout=6.0)
+        # 1. Wait for startup .zshrc -> oh-my-zsh.sh prompt (ConPTY may interleave OSC title between "ok" and "> ")
+        pty.wait_for("ok", timeout=6.0)
+        pty.wait_for("> ", timeout=6.0)
         time.sleep(0.1)
 
         # 2. Type 'git' and verify region_highlight + POSTDISPLAY ghost text render

@@ -2004,18 +2004,31 @@ int builtin_set(Shell *self, int argc, char **argv) {
             CallFrame *cf = self->call_stack;
             for (int i = 0; i < cf->argc; i++) free(cf->argv[i]);
             free(cf->argv);
-            cf->argc = new_argc;
             cf->argv = new_argc > 0 ? (char **)calloc((size_t)(new_argc + 1), sizeof(char *)) : NULL;
-            for (int i = 0; i < new_argc; i++) cf->argv[i] = _strdup(argv[idx + i]);
+            if (new_argc > 0 && !cf->argv) {
+                cf->argc = 0;
+                return 1;
+            }
+            cf->argc = new_argc;
+            if (cf->argv) {
+                for (int i = 0; i < new_argc; i++) cf->argv[i] = _strdup(argv[idx + i]);
+            }
         } else {
             if (self->script_argv_owned && self->script_argv) {
                 for (int i = 0; i < self->script_argc; i++) free(self->script_argv[i]);
                 free(self->script_argv);
             }
-            self->script_argc = new_argc;
             self->script_argv = new_argc > 0 ? (char **)calloc((size_t)(new_argc + 1), sizeof(char *)) : NULL;
+            if (new_argc > 0 && !self->script_argv) {
+                self->script_argc = 0;
+                self->script_argv_owned = false;
+                return 1;
+            }
+            self->script_argc = new_argc;
             self->script_argv_owned = (self->script_argv != NULL);
-            for (int i = 0; i < new_argc; i++) self->script_argv[i] = _strdup(argv[idx + i]);
+            if (self->script_argv) {
+                for (int i = 0; i < new_argc; i++) self->script_argv[i] = _strdup(argv[idx + i]);
+            }
         }
     }
     return 0;
